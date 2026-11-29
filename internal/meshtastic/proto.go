@@ -1,0 +1,448 @@
+package meshtastic
+
+// Minimal hand-written protobuf (de)serialization for the Meshtastic stream
+// protocol. We intentionally avoid depending on an unstable third-party
+// Meshtastic client, and the official pre-generated buf.build bindings are not
+// reachable in every build environment. Instead we decode/encode only the
+// handful of fields the gateway needs, using the low-level wire helpers from
+// google.golang.org/protobuf/encoding/protowire.
+//
+// Field numbers mirror the official meshtastic .proto definitions.
+
+import (
+	"math"
+
+	"google.golang.org/protobuf/encoding/protowire"
+)
+
+// PortNum values (subset we care about).
+const (
+	PortNumUnknown     = 0
+	PortNumTextMessage = 1  // TEXT_MESSAGE_APP
+	PortNumPosition    = 3  // POSITION_APP
+	PortNumNodeInfo    = 4  // NODEINFO_APP
+	PortNumTelemetry   = 67 // TELEMETRY_APP
+)
+
+// ----- outbound -----
+
+// ToRadio is the message we send to the node.
+type ToRadio struct {
+	WantConfigID *uint32     // field 3
+	Packet       *MeshPacket // field 1
+	Heartbeat    bool        // field 7 (empty Heartbeat message)
+}
+
+func (t *ToRadio) Marshal() []byte {
+	var b []byte
+	if t.Packet != nil {
+		b = protowire.AppendTag(b, 1, protowire.BytesType)
+		b = protowire.AppendBytes(b, t.Packet.Marshal())
+	}
+	if t.WantConfigID != nil {
+		b = protowire.AppendTag(b, 3, protowire.VarintType)
+		b = protowire.AppendVarint(b, uint64(*t.WantConfigID))
+	}
+	if t.Heartbeat {
+		b = protowire.AppendTag(b, 7, protowire.BytesType)
+		b = protowire.AppendBytes(b, nil)
+	}
+	return b
+}
+
+// ----- inbound -----
+
+// FromRadio is a message received from the node.
+type FromRadio struct {
+	ID               uint32      // field 1
+	Packet           *MeshPacket // field 2
+	MyInfo           *MyNodeInfo // field 3
+	NodeInfo         *NodeInfo   // field 4
+	ConfigCompleteID *uint32     // field 7
+}
+
+func UnmarshalFromRadio(data []byte) (*FromRadio, error) {
+	fr := &FromRadio{}
+	fields, err := wireFields(data)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range fields {
+		switch f.num {
+		case 1:
+			if f.typ == protowire.VarintType {
+				fr.ID = uint32(f.varint)
+			}
+		case 2:
+			if f.typ == protowire.BytesType {
+				mp, err := unmarshalMeshPacket(f.bytes)
+				if err != nil {
+					return nil, err
+				}
+				fr.Packet = mp
+			}
+		case 3:
+			if f.typ == protowire.BytesType {
+				mi, err := unmarshalMyNodeInfo(f.bytes)
+				if err != nil {
+					return nil, err
+				}
+				fr.MyInfo = mi
+			}
+		case 4:
+			if f.typ == protowire.BytesType {
+				ni, err := unmarshalNodeInfo(f.bytes)
+				if err != nil {
+					return nil, err
+				}
+				fr.NodeInfo = ni
+			}
+		case 7:
+			if f.typ == protowire.VarintType {
+				v := uint32(f.varint)
+				fr.ConfigCompleteID = &v
+			}
+		}
+	}
+	return fr, nil
+}
+
+// MyNodeInfo, field: my_node_num = 1.
+type MyNodeInfo struct {
+	MyNodeNum uint32
+}
+
+func unmarshalMyNodeInfo(data []byte) (*MyNodeInfo, error) {
+	mi := &MyNodeInfo{}
+	fields, err := wireFields(data)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range fields {
+		if f.num == 1 && f.typ == protowire.VarintType {
+			mi.MyNodeNum = uint32(f.varint)
+		}
+	}
+	return mi, nil
+}
+
+// NodeInfo: num = 1 (uint32), user = 2 (User), position = 3 (Position).
+type NodeInfo struct {
+	Num      uint32
+	User     *User
+	Position *Position
+}
+
+func unmarshalNodeInfo(data []byte) (*NodeInfo, error) {
+	ni := &NodeInfo{}
+	fields, err := wireFields(data)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range fields {
+		switch f.num {
+		case 1:
+			if f.typ == protowire.VarintType {
+				ni.Num = uint32(f.varint)
+			}
+		case 2:
+			if f.typ == protowire.BytesType {
+				u, err := unmarshalUser(f.bytes)
+				if err != nil {
+					return nil, err
+				}
+				ni.User = u
+			}
+		case 3:
+			if f.typ == protowire.BytesType {
+				p, err := unmarshalPosition(f.bytes)
+				if err != nil {
+					return nil, err
+				}
+				ni.Position = p
+			}
+		}
+	}
+	return ni, nil
+}
+
+// User: id = 1 (string), long_name = 2 (string), short_name = 3 (string).
+type User struct {
+	ID        string
+	LongName  string
+	ShortName string
+}
+
+func unmarshalUser(data []byte) (*User, error) {
+	u := &User{}
+	fields, err := wireFields(data)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range fields {
+		if f.typ != protowire.BytesType {
+			continue
+		}
+		switch f.num {
+		case 1:
+			u.ID = string(f.bytes)
+		case 2:
+			u.LongName = string(f.bytes)
+		case 3:
+			u.ShortName = string(f.bytes)
+		}
+	}
+	return u, nil
+}
+
+// Position: latitude_i = 1 (sfixed32), longitude_i = 2 (sfixed32),
+// altitude = 3 (int32).
+type Position struct {
+	LatitudeI  int32
+	LongitudeI int32
+	Altitude   int32
+	HasLat     bool
+	HasLon     bool
+	HasAlt     bool
+}
+
+func unmarshalPosition(data []byte) (*Position, error) {
+	p := &Position{}
+	fields, err := wireFields(data)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range fields {
+		switch f.num {
+		case 1:
+			if f.typ == protowire.Fixed32Type {
+				p.LatitudeI = int32(f.fix32)
+				p.HasLat = true
+			}
+		case 2:
+			if f.typ == protowire.Fixed32Type {
+				p.LongitudeI = int32(f.fix32)
+				p.HasLon = true
+			}
+		case 3:
+			if f.typ == protowire.VarintType {
+				p.Altitude = int32(f.varint)
+				p.HasAlt = true
+			}
+		}
+	}
+	return p, nil
+}
+
+// MeshPacket: from = 1 (fixed32), to = 2 (fixed32), decoded = 4 (Data),
+// rx_snr = 8 (float), hop_limit = 9 (uint32), rx_rssi = 13 (int32).
+type MeshPacket struct {
+	From     uint32
+	To       uint32
+	Decoded  *Data
+	RxSnr    float32
+	HopLimit uint32
+	RxRssi   int32
+
+	// fields used when sending text back to the mesh (unused by gateway core)
+	Channel uint32
+	ID      uint32
+}
+
+func (m *MeshPacket) Marshal() []byte {
+	var b []byte
+	if m.From != 0 {
+		b = protowire.AppendTag(b, 1, protowire.Fixed32Type)
+		b = protowire.AppendFixed32(b, m.From)
+	}
+	if m.To != 0 {
+		b = protowire.AppendTag(b, 2, protowire.Fixed32Type)
+		b = protowire.AppendFixed32(b, m.To)
+	}
+	if m.Channel != 0 {
+		b = protowire.AppendTag(b, 3, protowire.VarintType)
+		b = protowire.AppendVarint(b, uint64(m.Channel))
+	}
+	if m.Decoded != nil {
+		b = protowire.AppendTag(b, 4, protowire.BytesType)
+		b = protowire.AppendBytes(b, m.Decoded.Marshal())
+	}
+	if m.ID != 0 {
+		b = protowire.AppendTag(b, 6, protowire.VarintType)
+		b = protowire.AppendVarint(b, uint64(m.ID))
+	}
+	return b
+}
+
+func unmarshalMeshPacket(data []byte) (*MeshPacket, error) {
+	m := &MeshPacket{}
+	fields, err := wireFields(data)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range fields {
+		switch f.num {
+		case 1:
+			if f.typ == protowire.Fixed32Type {
+				m.From = f.fix32
+			}
+		case 2:
+			if f.typ == protowire.Fixed32Type {
+				m.To = f.fix32
+			}
+		case 4:
+			if f.typ == protowire.BytesType {
+				d, err := unmarshalData(f.bytes)
+				if err != nil {
+					return nil, err
+				}
+				m.Decoded = d
+			}
+		case 8:
+			if f.typ == protowire.Fixed32Type {
+				m.RxSnr = math.Float32frombits(f.fix32)
+			}
+		case 9:
+			if f.typ == protowire.VarintType {
+				m.HopLimit = uint32(f.varint)
+			}
+		case 13:
+			if f.typ == protowire.VarintType {
+				m.RxRssi = int32(f.varint)
+			}
+		}
+	}
+	return m, nil
+}
+
+// Data: portnum = 1 (enum/varint), payload = 2 (bytes).
+type Data struct {
+	Portnum int32
+	Payload []byte
+}
+
+func (d *Data) Marshal() []byte {
+	var b []byte
+	if d.Portnum != 0 {
+		b = protowire.AppendTag(b, 1, protowire.VarintType)
+		b = protowire.AppendVarint(b, uint64(d.Portnum))
+	}
+	if len(d.Payload) > 0 {
+		b = protowire.AppendTag(b, 2, protowire.BytesType)
+		b = protowire.AppendBytes(b, d.Payload)
+	}
+	return b
+}
+
+func unmarshalData(data []byte) (*Data, error) {
+	d := &Data{}
+	fields, err := wireFields(data)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range fields {
+		switch f.num {
+		case 1:
+			if f.typ == protowire.VarintType {
+				d.Portnum = int32(f.varint)
+			}
+		case 2:
+			if f.typ == protowire.BytesType {
+				d.Payload = f.bytes
+			}
+		}
+	}
+	return d, nil
+}
+
+// Telemetry: device_metrics = 1 (DeviceMetrics).
+// DeviceMetrics: battery_level = 1 (uint32).
+type Telemetry struct {
+	BatteryLevel int
+	HasBattery   bool
+}
+
+func UnmarshalTelemetry(data []byte) (*Telemetry, error) {
+	t := &Telemetry{}
+	fields, err := wireFields(data)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range fields {
+		if f.num == 1 && f.typ == protowire.BytesType {
+			dm, err := wireFields(f.bytes)
+			if err != nil {
+				return nil, err
+			}
+			for _, df := range dm {
+				if df.num == 1 && df.typ == protowire.VarintType {
+					t.BatteryLevel = int(df.varint)
+					t.HasBattery = true
+				}
+			}
+		}
+	}
+	return t, nil
+}
+
+// ----- low level wire decoding -----
+
+type wireField struct {
+	num    protowire.Number
+	typ    protowire.Type
+	varint uint64
+	fix32  uint32
+	fix64  uint64
+	bytes  []byte
+}
+
+func wireFields(b []byte) ([]wireField, error) {
+	var out []wireField
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return nil, protowire.ParseError(n)
+		}
+		b = b[n:]
+		f := wireField{num: num, typ: typ}
+		switch typ {
+		case protowire.VarintType:
+			v, m := protowire.ConsumeVarint(b)
+			if m < 0 {
+				return nil, protowire.ParseError(m)
+			}
+			f.varint = v
+			b = b[m:]
+		case protowire.Fixed32Type:
+			v, m := protowire.ConsumeFixed32(b)
+			if m < 0 {
+				return nil, protowire.ParseError(m)
+			}
+			f.fix32 = v
+			b = b[m:]
+		case protowire.Fixed64Type:
+			v, m := protowire.ConsumeFixed64(b)
+			if m < 0 {
+				return nil, protowire.ParseError(m)
+			}
+			f.fix64 = v
+			b = b[m:]
+		case protowire.BytesType:
+			v, m := protowire.ConsumeBytes(b)
+			if m < 0 {
+				return nil, protowire.ParseError(m)
+			}
+			f.bytes = v
+			b = b[m:]
+		default:
+			m := protowire.ConsumeFieldValue(num, typ, b)
+			if m < 0 {
+				return nil, protowire.ParseError(m)
+			}
+			b = b[m:]
+			continue
+		}
+		out = append(out, f)
+	}
+	return out, nil
+}

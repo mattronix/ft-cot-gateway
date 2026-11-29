@@ -1,0 +1,366 @@
+package meshtastic
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"math/rand"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Node holds the last-known state for a mesh node, keyed by node number.
+type Node struct {
+	Num       uint32
+	ID        string // canonical "!%08x"
+	Callsign  string // long name
+	ShortName string
+	LastLat   float64
+	LastLon   float64
+	LastAlt   float64
+	HasPos    bool
+	Battery   int
+	HasBatt   bool
+}
+
+// ConnConfig describes how to reach the node.
+type ConnConfig struct {
+	Connection string // "usb" or "tcp"
+	DevicePath string
+	TCPHost    string
+	TCPPort    int
+}
+
+// PositionEvent is emitted when a node reports a position (PLI).
+type PositionEvent struct {
+	Node     Node
+	Lat, Lon float64
+	Alt      float64
+	Battery  int
+	HasBatt  bool
+	SNR      float32
+	RSSI     int
+	Hops     int
+}
+
+// TextEvent is emitted when a node sends a text message (GeoChat).
+type TextEvent struct {
+	Node Node
+	Text string
+	SNR  float32
+	RSSI int
+	Hops int
+}
+
+// Handler receives translated mesh events.
+type Handler interface {
+	OnPosition(PositionEvent)
+	OnText(TextEvent)
+}
+
+// Client manages a single connection to a Meshtastic node.
+type Client struct {
+	cfg       ConnConfig
+	transport Transport
+	reader    *frameReader
+
+	mu        sync.RWMutex
+	nodes     map[uint32]*Node
+	myNodeNum uint32
+
+	writeMu sync.Mutex
+}
+
+// sendFrame serializes writes to the transport.
+func (c *Client) sendFrame(payload []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return writeFrame(c.transport, payload)
+}
+
+// NewClient dials/opens the configured transport. It does NOT perform the
+// handshake; call Handshake after construction.
+func NewClient(cfg ConnConfig) (*Client, error) {
+	var t Transport
+	var err error
+	switch strings.ToLower(cfg.Connection) {
+	case "tcp":
+		port := cfg.TCPPort
+		if port == 0 {
+			port = 4403
+		}
+		t, err = openTCP(cfg.TCPHost, port)
+	default: // usb / serial
+		dev := cfg.DevicePath
+		if dev == "" {
+			dev, err = detectSerialPort()
+			if err != nil {
+				return nil, fmt.Errorf("auto-detect serial: %w", err)
+			}
+			log.Printf("meshtastic: auto-detected serial device %s", dev)
+		}
+		t, err = openSerial(dev)
+	}
+	if err != nil {
+		return nil, err
+	}
+	c := &Client{
+		cfg:       cfg,
+		transport: t,
+		reader:    newFrameReader(t, nil),
+		nodes:     make(map[uint32]*Node),
+	}
+	c.reader.logFn = func(line string) {
+		log.Printf("meshtastic[fw]: %s", strings.TrimSpace(line))
+	}
+	return c, nil
+}
+
+// Close shuts the transport down.
+func (c *Client) Close() error {
+	if c.transport != nil {
+		return c.transport.Close()
+	}
+	return nil
+}
+
+// NodeCount returns the number of known nodes.
+func (c *Client) NodeCount() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.nodes)
+}
+
+// MyNodeNum returns the gateway node's own number (0 until handshake).
+func (c *Client) MyNodeNum() uint32 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.myNodeNum
+}
+
+// Handshake sends want_config_id and drains the initial config dump until the
+// node replies with config_complete_id == our nonce.
+func (c *Client) Handshake(ctx context.Context) error {
+	nonce := rand.Uint32()
+	if nonce == 0 {
+		nonce = 1
+	}
+	tr := &ToRadio{WantConfigID: &nonce}
+	if err := c.sendFrame(tr.Marshal()); err != nil {
+		return fmt.Errorf("send want_config_id: %w", err)
+	}
+
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("handshake timed out waiting for config_complete_id")
+		}
+		payload, err := c.reader.readFrame()
+		if err != nil {
+			return fmt.Errorf("handshake read: %w", err)
+		}
+		fr, err := UnmarshalFromRadio(payload)
+		if err != nil {
+			log.Printf("meshtastic: skipping unparseable FromRadio: %v", err)
+			continue
+		}
+		switch {
+		case fr.MyInfo != nil:
+			c.mu.Lock()
+			c.myNodeNum = fr.MyInfo.MyNodeNum
+			c.mu.Unlock()
+			log.Printf("meshtastic: my node num = %s", NodeID(fr.MyInfo.MyNodeNum))
+		case fr.NodeInfo != nil:
+			c.seedNode(fr.NodeInfo)
+		case fr.ConfigCompleteID != nil:
+			if *fr.ConfigCompleteID == nonce {
+				log.Printf("meshtastic: handshake complete, %d nodes known", c.NodeCount())
+				return nil
+			}
+		}
+	}
+}
+
+// Run reads live packets and dispatches translated events until ctx is done or
+// the transport fails. It also sends a periodic ToRadio{heartbeat} (~every 5
+// minutes) to keep the node link alive (important for TCP).
+func (c *Client) Run(ctx context.Context, h Handler) error {
+	hbCtx, cancelHB := context.WithCancel(ctx)
+	defer cancelHB()
+	go func() {
+		t := time.NewTicker(5 * time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-t.C:
+				if err := c.sendFrame((&ToRadio{Heartbeat: true}).Marshal()); err != nil {
+					log.Printf("meshtastic: node heartbeat failed: %v", err)
+				}
+			}
+		}
+	}()
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		payload, err := c.reader.readFrame()
+		if err != nil {
+			return fmt.Errorf("read: %w", err)
+		}
+		fr, err := UnmarshalFromRadio(payload)
+		if err != nil {
+			log.Printf("meshtastic: skipping unparseable FromRadio: %v", err)
+			continue
+		}
+		if fr.NodeInfo != nil {
+			c.seedNode(fr.NodeInfo)
+		}
+		if fr.Packet == nil || fr.Packet.Decoded == nil {
+			continue
+		}
+		c.handlePacket(fr.Packet, h)
+	}
+}
+
+func (c *Client) handlePacket(mp *MeshPacket, h Handler) {
+	my := c.MyNodeNum()
+	if mp.From == my && my != 0 {
+		return // ignore our own traffic
+	}
+	d := mp.Decoded
+	switch d.Portnum {
+	case PortNumTextMessage:
+		node := c.getOrCreate(mp.From)
+		h.OnText(TextEvent{
+			Node: *node,
+			Text: string(d.Payload),
+			SNR:  mp.RxSnr,
+			RSSI: int(mp.RxRssi),
+			Hops: int(mp.HopLimit),
+		})
+	case PortNumPosition:
+		pos, err := unmarshalPosition(d.Payload)
+		if err != nil {
+			log.Printf("meshtastic: bad position payload: %v", err)
+			return
+		}
+		node := c.updatePosition(mp.From, pos)
+		if !node.HasPos {
+			return
+		}
+		h.OnPosition(PositionEvent{
+			Node:    *node,
+			Lat:     node.LastLat,
+			Lon:     node.LastLon,
+			Alt:     node.LastAlt,
+			Battery: node.Battery,
+			HasBatt: node.HasBatt,
+			SNR:     mp.RxSnr,
+			RSSI:    int(mp.RxRssi),
+			Hops:    int(mp.HopLimit),
+		})
+	case PortNumNodeInfo:
+		user, err := unmarshalUser(d.Payload)
+		if err != nil {
+			log.Printf("meshtastic: bad user payload: %v", err)
+			return
+		}
+		c.updateUser(mp.From, user)
+	case PortNumTelemetry:
+		tel, err := UnmarshalTelemetry(d.Payload)
+		if err != nil {
+			return
+		}
+		if tel.HasBattery {
+			c.updateBattery(mp.From, tel.BatteryLevel)
+		}
+	}
+}
+
+// ----- node DB helpers -----
+
+func (c *Client) seedNode(ni *NodeInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := c.nodeLocked(ni.Num)
+	if ni.User != nil {
+		if ni.User.LongName != "" {
+			n.Callsign = ni.User.LongName
+		}
+		if ni.User.ShortName != "" {
+			n.ShortName = ni.User.ShortName
+		}
+	}
+	if ni.Position != nil {
+		applyPosition(n, ni.Position)
+	}
+}
+
+func (c *Client) updatePosition(num uint32, pos *Position) *Node {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := c.nodeLocked(num)
+	applyPosition(n, pos)
+	cp := *n
+	return &cp
+}
+
+func (c *Client) updateUser(num uint32, u *User) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := c.nodeLocked(num)
+	if u.LongName != "" {
+		n.Callsign = u.LongName
+	}
+	if u.ShortName != "" {
+		n.ShortName = u.ShortName
+	}
+}
+
+func (c *Client) updateBattery(num uint32, batt int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := c.nodeLocked(num)
+	n.Battery = batt
+	n.HasBatt = true
+}
+
+func (c *Client) getOrCreate(num uint32) *Node {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := c.nodeLocked(num)
+	cp := *n
+	return &cp
+}
+
+// nodeLocked returns the node for num, creating it if missing. Caller holds mu.
+func (c *Client) nodeLocked(num uint32) *Node {
+	n, ok := c.nodes[num]
+	if !ok {
+		n = &Node{Num: num, ID: NodeID(num)}
+		c.nodes[num] = n
+	}
+	return n
+}
+
+func applyPosition(n *Node, pos *Position) {
+	if pos.HasLat && pos.HasLon {
+		n.LastLat = float64(pos.LatitudeI) / 1e7
+		n.LastLon = float64(pos.LongitudeI) / 1e7
+		n.HasPos = true
+	}
+	if pos.HasAlt {
+		n.LastAlt = float64(pos.Altitude)
+	}
+}
+
+// NodeID returns the canonical "!%08x" form of a node number.
+func NodeID(num uint32) string {
+	return fmt.Sprintf("!%08x", num)
+}

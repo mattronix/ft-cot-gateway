@@ -1,0 +1,49 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          check-latest: true
+
+      - name: Build static binaries
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          LDFLAGS="-s -w -X main.Version=${VERSION}"
+          mkdir -p dist
+          build() {
+            echo "building $3"
+            GOOS=linux GOARCH="$1" GOARM="$2" \
+              go build -trimpath -ldflags "${LDFLAGS}" \
+              -o "dist/$3" ./cmd/ft-cot-gateway
+          }
+          build arm64 ""  ft-cot-gateway-linux-arm64
+          build arm   "7" ft-cot-gateway-linux-armv7
+          build amd64 ""  ft-cot-gateway-linux-amd64
+          ( cd dist && sha256sum ft-cot-gateway-linux-* > SHA256SUMS.txt )
+          ls -la dist
+
+      - name: Create release and upload assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/ft-cot-gateway-linux-arm64
+            dist/ft-cot-gateway-linux-armv7
+            dist/ft-cot-gateway-linux-amd64
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

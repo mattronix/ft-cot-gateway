@@ -1,0 +1,20 @@
+# Binaries
+/dist/
+/ft-cot-gateway
+*.exe
+*.test
+*.out
+
+# Go
+/vendor/
+go.work
+go.work.sum
+
+# Local config / secrets
+config.yaml
+*.local.yaml
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/

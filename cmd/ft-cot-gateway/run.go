@@ -1,0 +1,397 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/mattronix/ft-cot-gateway/internal/config"
+	"github.com/mattronix/ft-cot-gateway/internal/cot"
+	"github.com/mattronix/ft-cot-gateway/internal/fttak"
+	"github.com/mattronix/ft-cot-gateway/internal/meshtastic"
+)
+
+// gateway owns the full runtime: remote-config polling, heartbeats, and the
+// Meshtastic connect/translate/forward loop.
+type gateway struct {
+	local   *config.Local
+	client  *fttak.Client
+	version string
+	host    string
+	dryRun  bool
+
+	mu     sync.RWMutex
+	remote config.Remote
+
+	connMu    sync.Mutex
+	mesh      *meshtastic.Client
+	connected bool
+	lastError string
+
+	reconnect chan struct{}
+}
+
+func newGateway(local *config.Local, version string, dryRun bool) *gateway {
+	host, _ := os.Hostname()
+	if host == "" {
+		host = local.GatewayID
+	}
+	return &gateway{
+		local:     local,
+		client:    fttak.New(local.Server, local.APIKey),
+		version:   version,
+		host:      host,
+		dryRun:    dryRun,
+		remote:    config.Defaults(),
+		reconnect: make(chan struct{}, 1),
+	}
+}
+
+func (g *gateway) getRemote() config.Remote {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.remote
+}
+
+func (g *gateway) setRemote(r config.Remote) {
+	g.mu.Lock()
+	g.remote = r
+	g.mu.Unlock()
+}
+
+// Run starts the gateway and blocks until ctx is cancelled.
+func (g *gateway) Run(ctx context.Context) error {
+	// Fetch initial remote config (best-effort).
+	if r, found, err := g.client.GetConfig(ctx); err != nil {
+		log.Printf("config: initial fetch failed, using defaults: %v", err)
+	} else {
+		g.setRemote(r)
+		log.Printf("config: loaded (found=%v) connection=%s device=%s", found, r.Connection, deviceDesc(r))
+	}
+
+	if !g.dryRun {
+		if err := g.registerWithRetry(ctx); err != nil {
+			return err
+		}
+		go g.configPollLoop(ctx)
+		go g.heartbeatLoop(ctx)
+	}
+
+	g.meshLoop(ctx)
+	return ctx.Err()
+}
+
+// registerWithRetry registers with FrostTak, retrying with backoff.
+func (g *gateway) registerWithRetry(ctx context.Context) error {
+	backoff := 2 * time.Second
+	for {
+		err := g.client.Register(ctx, g.version, g.host)
+		if err == nil {
+			log.Printf("registered with FrostTak as %s (%s)", g.local.GatewayID, g.host)
+			return nil
+		}
+		log.Printf("register failed: %v (retrying in %s)", err, backoff)
+		if !sleepCtx(ctx, backoff) {
+			return ctx.Err()
+		}
+		backoff = nextBackoff(backoff, 60*time.Second)
+	}
+}
+
+// configPollLoop polls remote config and applies changes live.
+func (g *gateway) configPollLoop(ctx context.Context) {
+	for {
+		interval := time.Duration(g.getRemote().ConfigPollSeconds) * time.Second
+		if interval <= 0 {
+			interval = 60 * time.Second
+		}
+		if !sleepCtx(ctx, interval) {
+			return
+		}
+		r, found, err := g.client.GetConfig(ctx)
+		if err != nil {
+			log.Printf("config: poll failed: %v", err)
+			continue
+		}
+		if !found {
+			continue
+		}
+		old := g.getRemote()
+		g.setRemote(r)
+		if config.ConnectionChanged(old, r) {
+			log.Printf("config: connection settings changed (%s/%s -> %s/%s), reconnecting radio",
+				old.Connection, deviceDesc(old), r.Connection, deviceDesc(r))
+			g.triggerReconnect()
+		}
+	}
+}
+
+// heartbeatLoop posts heartbeats at the configured interval.
+func (g *gateway) heartbeatLoop(ctx context.Context) {
+	for {
+		interval := time.Duration(g.getRemote().HeartbeatSeconds) * time.Second
+		if interval <= 0 {
+			interval = 30 * time.Second
+		}
+		if !sleepCtx(ctx, interval) {
+			return
+		}
+		detail := g.heartbeatDetail()
+		if err := g.client.Heartbeat(ctx, g.version, detail); err != nil {
+			log.Printf("heartbeat failed: %v", err)
+		}
+	}
+}
+
+func (g *gateway) heartbeatDetail() fttak.HeartbeatDetail {
+	g.connMu.Lock()
+	defer g.connMu.Unlock()
+	nodes := 0
+	if g.mesh != nil {
+		nodes = g.mesh.NodeCount()
+	}
+	return fttak.HeartbeatDetail{
+		Connection: g.getRemote().Connection,
+		Nodes:      nodes,
+		Connected:  g.connected,
+		LastError:  g.lastError,
+	}
+}
+
+func (g *gateway) setConnState(connected bool, lastErr string) {
+	g.connMu.Lock()
+	g.connected = connected
+	if lastErr != "" {
+		g.lastError = lastErr
+	}
+	g.connMu.Unlock()
+}
+
+func (g *gateway) triggerReconnect() {
+	select {
+	case g.reconnect <- struct{}{}:
+	default:
+	}
+}
+
+// meshLoop maintains the Meshtastic connection, reconnecting on failure or when
+// connection settings change.
+func (g *gateway) meshLoop(ctx context.Context) {
+	backoff := 2 * time.Second
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		r := g.getRemote()
+		cc := meshtastic.ConnConfig{
+			Connection: r.Connection,
+			DevicePath: r.DevicePath,
+			TCPHost:    r.TCPHost,
+			TCPPort:    r.TCPPort,
+		}
+		mc, err := meshtastic.NewClient(cc)
+		if err != nil {
+			g.setConnState(false, err.Error())
+			log.Printf("meshtastic: connect failed: %v (retry in %s)", err, backoff)
+			if !sleepCtx(ctx, backoff) {
+				return
+			}
+			backoff = nextBackoff(backoff, 60*time.Second)
+			continue
+		}
+
+		g.connMu.Lock()
+		g.mesh = mc
+		g.connMu.Unlock()
+
+		runCtx, cancelRun := context.WithCancel(ctx)
+		// Cancel this connection's context if a reconnect is requested.
+		go func() {
+			select {
+			case <-runCtx.Done():
+			case <-g.reconnect:
+				log.Printf("meshtastic: reconnect requested")
+				cancelRun()
+			}
+		}()
+		// Closing the transport unblocks any in-flight blocking read, so a
+		// cancelled context (shutdown or reconnect) tears the connection down
+		// promptly instead of hanging on a silent radio.
+		go func() {
+			<-runCtx.Done()
+			mc.Close()
+		}()
+
+		// Handshake with a hard timeout, in case the node connects but never
+		// completes the config dump.
+		hsErr := make(chan error, 1)
+		go func() { hsErr <- mc.Handshake(runCtx) }()
+		var handshakeErr error
+		select {
+		case handshakeErr = <-hsErr:
+		case <-time.After(35 * time.Second):
+			handshakeErr = fmt.Errorf("handshake timed out")
+		case <-ctx.Done():
+			cancelRun()
+			return
+		}
+		if handshakeErr != nil {
+			g.setConnState(false, handshakeErr.Error())
+			log.Printf("meshtastic: handshake failed: %v", handshakeErr)
+			cancelRun()
+			if ctx.Err() != nil {
+				return
+			}
+			if !sleepCtx(ctx, backoff) {
+				return
+			}
+			backoff = nextBackoff(backoff, 60*time.Second)
+			continue
+		}
+
+		g.setConnState(true, "")
+		backoff = 2 * time.Second // reset after a good connect
+		log.Printf("meshtastic: connected (%s), relaying to FrostTak", deviceDesc(r))
+
+		runErr := mc.Run(runCtx, &handler{gw: g})
+		cancelRun()
+		mc.Close()
+		g.setConnState(false, errString(runErr))
+
+		if ctx.Err() != nil {
+			return
+		}
+		log.Printf("meshtastic: connection ended: %v (reconnecting in %s)", runErr, backoff)
+		if !sleepCtx(ctx, backoff) {
+			return
+		}
+		backoff = nextBackoff(backoff, 60*time.Second)
+	}
+}
+
+// ----- event handler: mesh -> CoT -> FrostTak -----
+
+type handler struct {
+	gw *gateway
+}
+
+func (h *handler) OnPosition(ev meshtastic.PositionEvent) {
+	r := h.gw.getRemote()
+	uid := meshUID(ev.Node.ID)
+	p := cot.PLI{
+		UID:        uid,
+		Type:       r.CotType,
+		Lat:        ev.Lat,
+		Lon:        ev.Lon,
+		Hae:        ev.Alt,
+		HasHae:     ev.Node.HasPos && ev.Alt != 0,
+		Callsign:   callsign(r.CallsignPrefix, ev.Node),
+		GroupName:  r.GroupName,
+		GroupRole:  r.GroupRole,
+		Version:    h.gw.version,
+		Battery:    ev.Battery,
+		HasBattery: ev.HasBatt,
+		Remarks:    fmt.Sprintf("via mesh; SNR %.1f RSSI %d hops %d", ev.SNR, ev.RSSI, ev.Hops),
+		Now:        time.Now(),
+		Stale:      time.Now().Add(time.Duration(r.StaleSeconds) * time.Second),
+	}
+	h.gw.emit(cot.BuildPLI(p))
+}
+
+func (h *handler) OnText(ev meshtastic.TextEvent) {
+	r := h.gw.getRemote()
+	if !r.ForwardText {
+		return
+	}
+	uid := meshUID(ev.Node.ID)
+	g := cot.GeoChat{
+		SenderUID:      uid,
+		SenderCallsign: callsign(r.CallsignPrefix, ev.Node),
+		Lat:            ev.Node.LastLat,
+		Lon:            ev.Node.LastLon,
+		HasPos:         ev.Node.HasPos,
+		Text:           ev.Text,
+		Now:            time.Now(),
+		Stale:          time.Now().Add(24 * time.Hour),
+	}
+	h.gw.emit(cot.BuildGeoChat(g))
+}
+
+// emit prints (dry run) or POSTs the CoT XML with retry/backoff.
+func (g *gateway) emit(xml string) {
+	if g.dryRun {
+		fmt.Println(xml)
+		return
+	}
+	ctx := context.Background()
+	backoff := 1 * time.Second
+	for attempt := 0; attempt < 5; attempt++ {
+		err := g.client.PostCoT(ctx, xml)
+		if err == nil {
+			log.Printf("cot: accepted (%d bytes)", len(xml))
+			return
+		}
+		log.Printf("cot: post failed (attempt %d): %v", attempt+1, err)
+		time.Sleep(backoff)
+		backoff = nextBackoff(backoff, 30*time.Second)
+	}
+	log.Printf("cot: giving up after retries, dropping event")
+}
+
+// ----- helpers -----
+
+func meshUID(nodeID string) string {
+	return "meshtastic-" + nodeID
+}
+
+func callsign(prefix string, n meshtastic.Node) string {
+	name := n.Callsign
+	if name == "" {
+		name = n.ShortName
+	}
+	if name == "" {
+		name = n.ID
+	}
+	return prefix + name
+}
+
+func deviceDesc(r config.Remote) string {
+	if strings.EqualFold(r.Connection, "tcp") {
+		return fmt.Sprintf("%s:%d", r.TCPHost, r.TCPPort)
+	}
+	if r.DevicePath == "" {
+		return "auto"
+	}
+	return r.DevicePath
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// sleepCtx sleeps for d or until ctx is cancelled. Returns false if cancelled.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func nextBackoff(cur, max time.Duration) time.Duration {
+	next := cur * 2
+	if next > max {
+		return max
+	}
+	return next
+}

@@ -1,0 +1,33 @@
+[Unit]
+Description=FrostTak Meshtastic-to-CoT Gateway
+Documentation=https://github.com/mattronix/ft-cot-gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Dedicated, unprivileged service account (created by install.sh).
+User=ft-cot-gateway
+Group=ft-cot-gateway
+# dialout grants access to /dev/ttyUSB*, /dev/ttyACM* serial devices.
+SupplementaryGroups=dialout
+
+ExecStart=/usr/local/bin/ft-cot-gateway --config /etc/ft-cot-gateway/config.yaml
+
+Restart=always
+RestartSec=5
+# Give up restarting only if it crash-loops very fast for a while.
+StartLimitIntervalSec=0
+
+# Hardening.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/etc/ft-cot-gateway
+# Serial devices must remain visible.
+DeviceAllow=char-ttyUSB rw
+DeviceAllow=char-ttyACM rw
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,9 @@
+# ft-cot-gateway local config.
+# Written by install.sh into /etc/ft-cot-gateway/config.yaml.
+# These three values are the ONLY on-disk settings; everything else (radio
+# connection, callsign prefix, intervals, etc.) is pushed from the FrostTak
+# server as remote config.
+
+server: "https://tak.example.com"
+apiKey: "ftk_replace_me"
+gatewayId: "pi-meshgw-01"
