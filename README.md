@@ -26,7 +26,7 @@ an API key, and a gateway id; everything else is pushed down live.
 FrostTak serves a templated installer with your key already baked in. On the Pi:
 
 ```bash
-curl -fsSL "https://<your-frosttak>/api/gateways/install.sh?id=pi-meshgw-01" | sudo -E bash
+curl -fsSL "https://<your-frosttak>/api/gateways/<gateway-id>/install.sh?token=<install-token>" | sudo sh
 ```
 
 That writes `/etc/ft-cot-gateway/config.yaml`, installs the binary to
