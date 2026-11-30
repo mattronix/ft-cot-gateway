@@ -6,12 +6,14 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
 	"syscall"
 
 	"github.com/mattronix/ft-cot-gateway/internal/config"
+	"github.com/mattronix/ft-cot-gateway/internal/logbuf"
 )
 
 // Version is overridden at build time via -ldflags "-X main.Version=...".
@@ -29,6 +31,10 @@ func main() {
 	}
 
 	log.SetFlags(log.LstdFlags | log.LUTC)
+	// Tee the standard logger into a capped ring so the runtime can stream recent
+	// lines to FrostTak for the admin log viewer — stderr/journald still get them.
+	logs := logbuf.New(256 * 1024)
+	log.SetOutput(io.MultiWriter(os.Stderr, logs))
 	log.Printf("ft-cot-gateway %s starting (config=%s, dryRun=%v)", Version, *configPath, *once)
 
 	local, err := config.LoadLocal(*configPath)
@@ -39,7 +45,7 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	gw := newGateway(local, Version, *once)
+	gw := newGateway(local, Version, *once, logs)
 	if err := gw.Run(ctx); err != nil && ctx.Err() == nil {
 		log.Fatalf("gateway: %v", err)
 	}

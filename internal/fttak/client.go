@@ -255,6 +255,21 @@ func (c *Client) Heartbeat(ctx context.Context, version string, detail Heartbeat
 	return nil
 }
 
+// PushLogs streams recent daemon log output to FrostTak for the admin "gateway
+// logs" viewer. Authed by the same X-API-Key as the heartbeat, so the server
+// resolves which gateway the lines belong to. Best-effort: a failure just means
+// the viewer misses a window (the logs still go to local stderr/journald).
+func (c *Client) PushLogs(ctx context.Context, logs []byte) error {
+	code, resp, err := c.do(ctx, http.MethodPost, "/api/gateways/logs", "text/plain; charset=utf-8", logs)
+	if err != nil {
+		return err
+	}
+	if code < 200 || code >= 300 {
+		return fmt.Errorf("logs: HTTP %d: %s", code, truncate(resp))
+	}
+	return nil
+}
+
 // PostCoT submits a raw CoT XML event to the ingest endpoint. The server
 // derives the channel from the API-key principal's grants.
 func (c *Client) PostCoT(ctx context.Context, xml string) error {

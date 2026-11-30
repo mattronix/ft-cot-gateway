@@ -12,6 +12,7 @@ import (
 	"github.com/mattronix/ft-cot-gateway/internal/config"
 	"github.com/mattronix/ft-cot-gateway/internal/cot"
 	"github.com/mattronix/ft-cot-gateway/internal/fttak"
+	"github.com/mattronix/ft-cot-gateway/internal/logbuf"
 	"github.com/mattronix/ft-cot-gateway/internal/meshtastic"
 	"github.com/mattronix/ft-cot-gateway/internal/selfupdate"
 )
@@ -21,6 +22,7 @@ import (
 type gateway struct {
 	local   *config.Local
 	client  *fttak.Client
+	logBuf  *logbuf.Buffer
 	version string
 	host    string
 	dryRun  bool
@@ -41,7 +43,7 @@ type gateway struct {
 	reconnect chan struct{}
 }
 
-func newGateway(local *config.Local, version string, dryRun bool) *gateway {
+func newGateway(local *config.Local, version string, dryRun bool, logBuf *logbuf.Buffer) *gateway {
 	host, _ := os.Hostname()
 	if host == "" {
 		host = local.GatewayID
@@ -49,6 +51,7 @@ func newGateway(local *config.Local, version string, dryRun bool) *gateway {
 	return &gateway{
 		local:     local,
 		client:    fttak.New(local.Server, local.APIKey, version),
+		logBuf:    logBuf,
 		version:   version,
 		host:      host,
 		dryRun:    dryRun,
@@ -86,10 +89,27 @@ func (g *gateway) Run(ctx context.Context) error {
 		}
 		go g.configPollLoop(ctx)
 		go g.heartbeatLoop(ctx)
+		go g.logPushLoop(ctx)
 	}
 
 	g.meshLoop(ctx)
 	return ctx.Err()
+}
+
+// logPushLoop streams buffered daemon logs to FrostTak every few seconds so the
+// admin "gateway logs" viewer stays live. Best-effort: a failed push drops that
+// window rather than blocking or spamming the log (which would feed back in).
+func (g *gateway) logPushLoop(ctx context.Context) {
+	for {
+		if !sleepCtx(ctx, 8*time.Second) {
+			return
+		}
+		data := g.logBuf.Take()
+		if len(data) == 0 {
+			continue
+		}
+		_ = g.client.PushLogs(ctx, data)
+	}
 }
 
 // registerWithRetry registers with FrostTak, retrying with backoff.
