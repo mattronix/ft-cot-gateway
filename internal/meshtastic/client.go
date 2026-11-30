@@ -67,10 +67,12 @@ type Client struct {
 	transport Transport
 	reader    *frameReader
 
-	mu        sync.RWMutex
-	nodes     map[uint32]*Node
-	myNodeNum uint32
-	channels  map[int32]Channel
+	mu           sync.RWMutex
+	nodes        map[uint32]*Node
+	myNodeNum    uint32
+	channels     map[int32]Channel
+	radioConfig  map[string]any
+	moduleConfig map[string]any
 
 	writeMu sync.Mutex
 }
@@ -109,16 +111,34 @@ func NewClient(cfg ConnConfig) (*Client, error) {
 		return nil, err
 	}
 	c := &Client{
-		cfg:       cfg,
-		transport: t,
-		reader:    newFrameReader(t, nil),
-		nodes:     make(map[uint32]*Node),
-		channels:  make(map[int32]Channel),
+		cfg:          cfg,
+		transport:    t,
+		reader:       newFrameReader(t, nil),
+		nodes:        make(map[uint32]*Node),
+		channels:     make(map[int32]Channel),
+		radioConfig:  make(map[string]any),
+		moduleConfig: make(map[string]any),
 	}
 	c.reader.logFn = func(line string) {
 		log.Printf("meshtastic[fw]: %s", strings.TrimSpace(line))
 	}
 	return c, nil
+}
+
+// SendText broadcasts a text message onto the mesh on the given channel index.
+// Used to relay FrostTak chat onto the mesh.
+func (c *Client) SendText(channel int32, text string) error {
+	id := rand.Uint32()
+	if id == 0 {
+		id = 1
+	}
+	pkt := &MeshPacket{
+		To:      0xffffffff,
+		Channel: uint32(channel),
+		ID:      id,
+		Decoded: &Data{Portnum: PortNumTextMessage, Payload: []byte(text)},
+	}
+	return c.sendFrame((&ToRadio{Packet: pkt}).Marshal())
 }
 
 // Close shuts the transport down.
@@ -182,6 +202,10 @@ func (c *Client) Handshake(ctx context.Context) error {
 			c.seedNode(fr.NodeInfo)
 		case fr.Channel != nil:
 			c.storeChannel(fr.Channel)
+		case fr.ConfigRaw != nil:
+			c.mergeRadioConfig(c.radioConfig, fr.ConfigRaw)
+		case fr.ModuleConfigRaw != nil:
+			c.mergeRadioConfig(c.moduleConfig, fr.ModuleConfigRaw)
 		case fr.ConfigCompleteID != nil:
 			if *fr.ConfigCompleteID == nonce {
 				log.Printf("meshtastic: handshake complete, %d nodes known", c.NodeCount())
@@ -287,6 +311,44 @@ func (c *Client) handlePacket(mp *MeshPacket, h Handler) {
 			c.updateBattery(mp.From, tel.BatteryLevel)
 		}
 	}
+}
+
+// mergeRadioConfig decodes one Config/ModuleConfig sub-message (the node sends
+// one FromRadio per sub-config — device, lora, mqtt, telemetry, …, each a
+// distinct key in the oneof) and merges its top-level keys into dst.
+func (c *Client) mergeRadioConfig(dst map[string]any, raw []byte) {
+	decoded := DecodeUnknown(raw)
+	if decoded == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, v := range decoded {
+		dst[k] = v
+	}
+}
+
+// RadioConfigSnapshot returns the node's raw Config/ModuleConfig dump
+// (decoded generically — see DecodeUnknown) for debugging/future use, or nil
+// if nothing has been captured yet.
+func (c *Client) RadioConfigSnapshot() map[string]any {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if len(c.radioConfig) == 0 && len(c.moduleConfig) == 0 {
+		return nil
+	}
+	// Shallow-copy both maps: each is only ever mutated by whole-key
+	// replacement (never in-place), so a shallow copy is safe to use lock-free
+	// after we return (e.g. while json-marshaling it on the heartbeat path).
+	cfg := make(map[string]any, len(c.radioConfig))
+	for k, v := range c.radioConfig {
+		cfg[k] = v
+	}
+	mod := make(map[string]any, len(c.moduleConfig))
+	for k, v := range c.moduleConfig {
+		mod[k] = v
+	}
+	return map[string]any{"config": cfg, "moduleConfig": mod}
 }
 
 // ----- channel DB -----

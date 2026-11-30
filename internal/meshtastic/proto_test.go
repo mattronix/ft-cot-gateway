@@ -116,6 +116,35 @@ func TestDecodeChannel(t *testing.T) {
 	}
 }
 
+func TestDecodeUnknown(t *testing.T) {
+	// A fake "lora config" sub-message: region=3 (varint), name="US" (string).
+	var inner []byte
+	inner = protowire.AppendTag(inner, 1, protowire.VarintType)
+	inner = protowire.AppendVarint(inner, 3)
+	inner = protowire.AppendTag(inner, 2, protowire.BytesType)
+	inner = protowire.AppendBytes(inner, []byte("US"))
+
+	// Config{ lora (field 6) = inner }
+	var cfg []byte
+	cfg = protowire.AppendTag(cfg, 6, protowire.BytesType)
+	cfg = protowire.AppendBytes(cfg, inner)
+
+	got := DecodeUnknown(cfg)
+	if got == nil {
+		t.Fatal("DecodeUnknown returned nil")
+	}
+	nested, ok := got["6"].(map[string]any)
+	if !ok {
+		t.Fatalf("got[6] = %#v, want nested map", got["6"])
+	}
+	if nested["1"] != uint64(3) {
+		t.Errorf("nested[1] = %#v, want 3", nested["1"])
+	}
+	if nested["2"] != "US" {
+		t.Errorf("nested[2] = %#v, want \"US\"", nested["2"])
+	}
+}
+
 func TestFramingRoundTrip(t *testing.T) {
 	payload := []byte{0x08, 0x96, 0x01} // arbitrary protobuf bytes
 	var buf bytes.Buffer

@@ -44,12 +44,14 @@ type Remote struct {
 	TCPHost           string  `json:"tcpHost"`           // for connection=="tcp"
 	TCPPort           int     `json:"tcpPort"`           // default 4403
 	Channel           *string `json:"channel"`           // informational; may be null
+	MeshTxChannel     int32   `json:"meshTxChannel"`     // mesh channel index FrostTak chat is sent out on
+	CotRoom           string  `json:"cotRoom"`           // GeoChat room mesh text is tagged with on FrostTak
 	CallsignPrefix    string  `json:"callsignPrefix"`    // e.g. "MESH-"
 	CotType           string  `json:"cotType"`           // e.g. "a-f-G-U-C"
 	StaleSeconds      int     `json:"staleSeconds"`      // PLI stale window
 	HeartbeatSeconds  int     `json:"heartbeatSeconds"`  // server heartbeat interval
 	ConfigPollSeconds int     `json:"configPollSeconds"` // remote-config poll interval
-	ForwardText       bool    `json:"forwardText"`       // forward TEXT_MESSAGE as GeoChat
+	ChatEnabled       bool    `json:"chatEnabled"`       // relay mesh text <-> FrostTak GeoChat, both directions
 	GroupName         string  `json:"groupName"`         // CoT __group name
 	GroupRole         string  `json:"groupRole"`         // CoT __group role
 }
@@ -62,12 +64,14 @@ func Defaults() Remote {
 		TCPHost:           "",
 		TCPPort:           4403,
 		Channel:           nil,
+		MeshTxChannel:     0,
+		CotRoom:           "All Chat Rooms",
 		CallsignPrefix:    "MESH-",
 		CotType:           "a-f-G-U-C",
 		StaleSeconds:      300,
 		HeartbeatSeconds:  30,
 		ConfigPollSeconds: 60,
-		ForwardText:       true,
+		ChatEnabled:       true,
 		GroupName:         "Cyan",
 		GroupRole:         "Team Member",
 	}
@@ -104,6 +108,9 @@ func (r *Remote) ApplyDefaults() {
 	}
 	if r.GroupRole == "" {
 		r.GroupRole = d.GroupRole
+	}
+	if r.CotRoom == "" {
+		r.CotRoom = d.CotRoom
 	}
 }
 

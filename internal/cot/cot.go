@@ -75,10 +75,14 @@ func BuildPLI(p PLI) string {
 	return b.String()
 }
 
+// AllChatRooms is the default GeoChat room (FrostTak's broadcast room).
+const AllChatRooms = "All Chat Rooms"
+
 // GeoChat holds the inputs for a chat CoT event.
 type GeoChat struct {
 	SenderUID      string // the node's PLI uid, e.g. "meshtastic-!a4c138b4"
 	SenderCallsign string // full callsign incl. prefix
+	Room           string // GeoChat room/chatroom; "" defaults to AllChatRooms
 	Lat            float64
 	Lon            float64
 	HasPos         bool
@@ -87,10 +91,14 @@ type GeoChat struct {
 	Stale          time.Time // typically now + 24h
 }
 
-// BuildGeoChat renders an "All Chat Rooms" GeoChat CoT event.
+// BuildGeoChat renders a GeoChat CoT event, tagged to g.Room (default "All Chat Rooms").
 func BuildGeoChat(g GeoChat) string {
+	room := g.Room
+	if room == "" {
+		room = AllChatRooms
+	}
 	msgID := NewUUID()
-	uid := fmt.Sprintf("GeoChat.%s.All Chat Rooms.%s", g.SenderUID, msgID)
+	uid := fmt.Sprintf("GeoChat.%s.%s.%s", g.SenderUID, room, msgID)
 	source := "BAO.F.ATAK." + g.SenderUID
 	now := fmtTime(g.Now)
 	lat, lon := g.Lat, g.Lon
@@ -102,13 +110,13 @@ func BuildGeoChat(g GeoChat) string {
 		esc(uid), now, now, fmtTime(g.Stale))
 	fmt.Fprintf(&b, `<point lat="%.7f" lon="%.7f" hae="0" ce="9999999" le="9999999"/>`, lat, lon)
 	b.WriteString(`<detail>`)
-	fmt.Fprintf(&b, `<__chat parent="RootContactGroup" groupOwner="false" messageId="%s" chatroom="All Chat Rooms" id="All Chat Rooms" senderCallsign="%s">`,
-		esc(msgID), esc(g.SenderCallsign))
-	fmt.Fprintf(&b, `<chatgrp uid0="%s" uid1="All Chat Rooms" id="All Chat Rooms"/>`, esc(g.SenderUID))
+	fmt.Fprintf(&b, `<__chat parent="RootContactGroup" groupOwner="false" messageId="%s" chatroom="%s" id="%s" senderCallsign="%s">`,
+		esc(msgID), esc(room), esc(room), esc(g.SenderCallsign))
+	fmt.Fprintf(&b, `<chatgrp uid0="%s" uid1="%s" id="%s"/>`, esc(g.SenderUID), esc(room), esc(room))
 	b.WriteString(`</__chat>`)
 	fmt.Fprintf(&b, `<link uid="%s" type="a-f-G-U-C" relation="p-p"/>`, esc(g.SenderUID))
-	fmt.Fprintf(&b, `<remarks source="%s" to="All Chat Rooms" time="%s">%s</remarks>`,
-		esc(source), now, esc(g.Text))
+	fmt.Fprintf(&b, `<remarks source="%s" to="%s" time="%s">%s</remarks>`,
+		esc(source), esc(room), now, esc(g.Text))
 	b.WriteString(`</detail></event>`)
 	return b.String()
 }

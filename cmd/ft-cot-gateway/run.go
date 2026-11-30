@@ -41,6 +41,11 @@ type gateway struct {
 	lastUpdateAt      time.Time
 
 	reconnect chan struct{}
+
+	// chatCursor is the sentAt of the newest FrostTak chat message already
+	// relayed onto the mesh. Starts at "now" on launch so a restart never
+	// replays chat history onto the radio.
+	chatCursor time.Time
 }
 
 func newGateway(local *config.Local, version string, dryRun bool, logBuf *logbuf.Buffer) *gateway {
@@ -49,14 +54,15 @@ func newGateway(local *config.Local, version string, dryRun bool, logBuf *logbuf
 		host = local.GatewayID
 	}
 	return &gateway{
-		local:     local,
-		client:    fttak.New(local.Server, local.APIKey, version),
-		logBuf:    logBuf,
-		version:   version,
-		host:      host,
-		dryRun:    dryRun,
-		remote:    config.Defaults(),
-		reconnect: make(chan struct{}, 1),
+		local:      local,
+		client:     fttak.New(local.Server, local.APIKey, version),
+		logBuf:     logBuf,
+		version:    version,
+		host:       host,
+		dryRun:     dryRun,
+		remote:     config.Defaults(),
+		reconnect:  make(chan struct{}, 1),
+		chatCursor: time.Now(),
 	}
 }
 
@@ -74,8 +80,9 @@ func (g *gateway) setRemote(r config.Remote) {
 
 // Run starts the gateway and blocks until ctx is cancelled.
 func (g *gateway) Run(ctx context.Context) error {
-	// Fetch initial remote config (best-effort).
-	if r, upd, found, err := g.client.GetConfig(ctx); err != nil {
+	// Fetch initial remote config (best-effort). A refresh flag is moot here —
+	// the mesh connection hasn't started yet, so the handshake runs fresh anyway.
+	if r, upd, _, found, err := g.client.GetConfig(ctx); err != nil {
 		log.Printf("config: initial fetch failed, using defaults: %v", err)
 	} else {
 		g.setRemote(r)
@@ -90,6 +97,7 @@ func (g *gateway) Run(ctx context.Context) error {
 		go g.configPollLoop(ctx)
 		go g.heartbeatLoop(ctx)
 		go g.logPushLoop(ctx)
+		go g.chatPollLoop(ctx)
 	}
 
 	g.meshLoop(ctx)
@@ -109,6 +117,61 @@ func (g *gateway) logPushLoop(ctx context.Context) {
 			continue
 		}
 		_ = g.client.PushLogs(ctx, data)
+	}
+}
+
+// chatPollLoop polls FrostTak for new chat on the configured room and relays
+// each message onto the mesh's configured TX channel. Best-effort: a failed
+// poll just retries next tick, and a send only happens while the radio is
+// connected (silently skipped otherwise rather than queued — chat is
+// best-effort, not guaranteed delivery).
+func (g *gateway) chatPollLoop(ctx context.Context) {
+	for {
+		interval := time.Duration(g.getRemote().HeartbeatSeconds) * time.Second
+		if interval <= 0 {
+			interval = 30 * time.Second
+		}
+		if !sleepCtx(ctx, interval) {
+			return
+		}
+		r := g.getRemote()
+		if !r.ChatEnabled {
+			continue
+		}
+
+		g.connMu.Lock()
+		cursor := g.chatCursor
+		g.connMu.Unlock()
+
+		msgs, err := g.client.PollChat(ctx, r.CotRoom, cursor)
+		if err != nil {
+			log.Printf("chat: poll failed: %v", err)
+			continue
+		}
+		if len(msgs) == 0 {
+			continue
+		}
+
+		g.connMu.Lock()
+		mesh := g.mesh
+		connected := g.connected
+		g.connMu.Unlock()
+
+		for _, m := range msgs {
+			if m.SentAt.After(cursor) {
+				cursor = m.SentAt
+			}
+			if !connected || mesh == nil {
+				continue
+			}
+			text := fmt.Sprintf("%s: %s", m.SenderCallsign, m.Text)
+			if err := mesh.SendText(r.MeshTxChannel, text); err != nil {
+				log.Printf("chat: send to mesh failed: %v", err)
+			}
+		}
+		g.connMu.Lock()
+		g.chatCursor = cursor
+		g.connMu.Unlock()
 	}
 }
 
@@ -139,12 +202,16 @@ func (g *gateway) configPollLoop(ctx context.Context) {
 		if !sleepCtx(ctx, interval) {
 			return
 		}
-		r, upd, found, err := g.client.GetConfig(ctx)
+		r, upd, refresh, found, err := g.client.GetConfig(ctx)
 		if err != nil {
 			log.Printf("config: poll failed: %v", err)
 			continue
 		}
 		g.maybeSelfUpdate(ctx, upd) // may replace the binary and exit
+		if refresh {
+			log.Printf("config: admin requested a fresh channel/radio-config dump; reconnecting")
+			g.triggerReconnect()
+		}
 		if !found {
 			continue
 		}
@@ -180,6 +247,7 @@ func (g *gateway) heartbeatDetail() fttak.HeartbeatDetail {
 	defer g.connMu.Unlock()
 	nodes := 0
 	var channels []fttak.ChannelInfo
+	var radioConfig map[string]any
 	if g.mesh != nil {
 		nodes = g.mesh.NodeCount()
 		for _, ch := range g.mesh.Channels() {
@@ -192,14 +260,16 @@ func (g *gateway) heartbeatDetail() fttak.HeartbeatDetail {
 				DownlinkEnabled: ch.DownlinkEnabled,
 			})
 		}
+		radioConfig = g.mesh.RadioConfigSnapshot()
 	}
 	return fttak.HeartbeatDetail{
-		Connection: g.getRemote().Connection,
-		Nodes:      nodes,
-		Connected:  g.connected,
-		LastError:  g.lastError,
-		Update:     g.updateStatus,
-		Channels:   channels,
+		Connection:  g.getRemote().Connection,
+		Nodes:       nodes,
+		Connected:   g.connected,
+		LastError:   g.lastError,
+		Update:      g.updateStatus,
+		Channels:    channels,
+		RadioConfig: radioConfig,
 	}
 }
 
@@ -395,13 +465,14 @@ func (h *handler) OnPosition(ev meshtastic.PositionEvent) {
 
 func (h *handler) OnText(ev meshtastic.TextEvent) {
 	r := h.gw.getRemote()
-	if !r.ForwardText {
+	if !r.ChatEnabled {
 		return
 	}
 	uid := meshUID(ev.Node.ID)
 	g := cot.GeoChat{
 		SenderUID:      uid,
 		SenderCallsign: callsign(r.CallsignPrefix, ev.Node),
+		Room:           r.CotRoom,
 		Lat:            ev.Node.LastLat,
 		Lon:            ev.Node.LastLon,
 		HasPos:         ev.Node.HasPos,

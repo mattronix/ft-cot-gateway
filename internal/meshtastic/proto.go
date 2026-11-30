@@ -10,7 +10,9 @@ package meshtastic
 // Field numbers mirror the official meshtastic .proto definitions.
 
 import (
+	"encoding/base64"
 	"math"
+	"strconv"
 
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -59,6 +61,8 @@ type FromRadio struct {
 	MyInfo           *MyNodeInfo // field 3
 	NodeInfo         *NodeInfo   // field 4
 	ConfigCompleteID *uint32     // field 7
+	ConfigRaw        []byte      // field 5 (Config, one sub-message per handshake message)
+	ModuleConfigRaw  []byte      // field 9 (ModuleConfig, ditto)
 	Channel          *Channel    // field 10
 }
 
@@ -110,6 +114,14 @@ func UnmarshalFromRadio(data []byte) (*FromRadio, error) {
 					return nil, err
 				}
 				fr.Channel = ch
+			}
+		case 5:
+			if f.typ == protowire.BytesType {
+				fr.ConfigRaw = f.bytes
+			}
+		case 9:
+			if f.typ == protowire.BytesType {
+				fr.ModuleConfigRaw = f.bytes
 			}
 		}
 	}
@@ -476,6 +488,60 @@ func UnmarshalTelemetry(data []byte) (*Telemetry, error) {
 		}
 	}
 	return t, nil
+}
+
+// DecodeUnknown recursively decodes arbitrary protobuf bytes into a generic
+// JSON-friendly map keyed by field number, for messages whose full schema
+// isn't worth hand-mapping just to display it (Config/ModuleConfig have a
+// large oneof-of-oneofs schema; this is enough to store/render them for
+// debugging without replicating that schema here).
+func DecodeUnknown(data []byte) map[string]any {
+	fields, err := wireFields(data)
+	if err != nil || len(fields) == 0 {
+		return nil
+	}
+	out := map[string]any{}
+	for _, f := range fields {
+		key := strconv.Itoa(int(f.num))
+		var val any
+		switch f.typ {
+		case protowire.VarintType:
+			val = f.varint
+		case protowire.Fixed32Type:
+			val = f.fix32
+		case protowire.Fixed64Type:
+			val = f.fix64
+		case protowire.BytesType:
+			if nested := DecodeUnknown(f.bytes); nested != nil {
+				val = nested
+			} else if isPrintableASCII(f.bytes) {
+				val = string(f.bytes)
+			} else {
+				val = base64.StdEncoding.EncodeToString(f.bytes)
+			}
+		default:
+			continue
+		}
+		if existing, ok := out[key]; ok {
+			if list, isList := existing.([]any); isList {
+				out[key] = append(list, val)
+			} else {
+				out[key] = []any{existing, val}
+			}
+		} else {
+			out[key] = val
+		}
+	}
+	return out
+}
+
+func isPrintableASCII(b []byte) bool {
+	for _, c := range b {
+		if c < 0x20 || c > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 // ----- low level wire decoding -----

@@ -181,34 +181,38 @@ type UpdateInfo struct {
 }
 
 // configEnvelope is the GET /api/gateways/config response shape:
-// {"config": {...}, "update": {...}|null}. A bare config object (no envelope)
-// is tolerated for version skew with older servers.
+// {"config": {...}, "update": {...}|null, "refresh": bool}. A bare config
+// object (no envelope) is tolerated for version skew with older servers.
 type configEnvelope struct {
-	Config json.RawMessage `json:"config"`
-	Update *UpdateInfo     `json:"update"`
+	Config  json.RawMessage `json:"config"`
+	Update  *UpdateInfo     `json:"update"`
+	Refresh bool            `json:"refresh"`
 }
 
 // GetConfig fetches this gateway's remote config plus any self-update
-// instruction. A 404 or empty body yields defaults with (found=false, update=nil).
-func (c *Client) GetConfig(ctx context.Context) (cfg config.Remote, update *UpdateInfo, found bool, err error) {
+// instruction and a one-shot "refresh" command (admin asked, via the Gateways
+// UI, for a fresh channel/radio-config dump — the caller should reconnect to
+// re-run the handshake). A 404 or empty body yields defaults with
+// (found=false, update=nil, refresh=false).
+func (c *Client) GetConfig(ctx context.Context) (cfg config.Remote, update *UpdateInfo, refresh bool, found bool, err error) {
 	code, resp, err := c.do(ctx, http.MethodGet, "/api/gateways/config", "", nil)
 	if err != nil {
-		return config.Defaults(), nil, false, err
+		return config.Defaults(), nil, false, false, err
 	}
 	if code == http.StatusNotFound {
-		return config.Defaults(), nil, false, nil
+		return config.Defaults(), nil, false, false, nil
 	}
 	if code < 200 || code >= 300 {
-		return config.Defaults(), nil, false, fmt.Errorf("config: HTTP %d: %s", code, truncate(resp))
+		return config.Defaults(), nil, false, false, fmt.Errorf("config: HTTP %d: %s", code, truncate(resp))
 	}
 	trimmed := strings.TrimSpace(string(resp))
 	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
-		return config.Defaults(), nil, false, nil
+		return config.Defaults(), nil, false, false, nil
 	}
 
 	var env configEnvelope
 	if err := json.Unmarshal(resp, &env); err != nil {
-		return config.Defaults(), nil, false, fmt.Errorf("config: parse: %w", err)
+		return config.Defaults(), nil, false, false, fmt.Errorf("config: parse: %w", err)
 	}
 	// Tolerate a bare config object from an older server (no "config" key).
 	cfgBytes := env.Config
@@ -217,14 +221,14 @@ func (c *Client) GetConfig(ctx context.Context) (cfg config.Remote, update *Upda
 	}
 	ct := strings.TrimSpace(string(cfgBytes))
 	if ct == "" || ct == "{}" || ct == "null" {
-		return config.Defaults(), env.Update, false, nil
+		return config.Defaults(), env.Update, env.Refresh, false, nil
 	}
 	var r config.Remote
 	if err := json.Unmarshal(cfgBytes, &r); err != nil {
-		return config.Defaults(), env.Update, false, fmt.Errorf("config: parse: %w", err)
+		return config.Defaults(), env.Update, env.Refresh, false, fmt.Errorf("config: parse: %w", err)
 	}
 	r.ApplyDefaults()
-	return r, env.Update, true, nil
+	return r, env.Update, env.Refresh, true, nil
 }
 
 // ChannelInfo mirrors meshtastic.ChannelInfo for the heartbeat payload: one of
@@ -247,6 +251,10 @@ type HeartbeatDetail struct {
 	LastError  string        `json:"lastError,omitempty"`
 	Update     string        `json:"update,omitempty"` // self-update progress/last-error, for the admin UI
 	Channels   []ChannelInfo `json:"channels,omitempty"`
+	// RadioConfig is the node's raw Config/ModuleConfig dump, generically
+	// decoded (field numbers, not names — see meshtastic.DecodeUnknown).
+	// Stored and rendered read-only in the admin UI for debugging.
+	RadioConfig map[string]any `json:"radioConfig,omitempty"`
 }
 
 type heartbeatRequest struct {
@@ -281,6 +289,39 @@ func (c *Client) PushLogs(ctx context.Context, logs []byte) error {
 		return fmt.Errorf("logs: HTTP %d: %s", code, truncate(resp))
 	}
 	return nil
+}
+
+// ChatMessage is one FrostTak GeoChat message pending relay onto the mesh.
+type ChatMessage struct {
+	SenderCallsign string    `json:"senderCallsign"`
+	Text           string    `json:"text"`
+	SentAt         time.Time `json:"sentAt"`
+}
+
+// PollChat fetches new GeoChat messages posted to room since the given cursor
+// (zero time = "from now", returns none but still echoes a cursor), excluding
+// mesh-originated messages so a gateway never re-broadcasts its own relay.
+func (c *Client) PollChat(ctx context.Context, room string, since time.Time) ([]ChatMessage, error) {
+	q := neturl.Values{}
+	q.Set("room", room)
+	if !since.IsZero() {
+		q.Set("since", since.UTC().Format(time.RFC3339Nano))
+	}
+	code, resp, err := c.do(ctx, http.MethodGet, "/api/gateways/chat?"+q.Encode(), "", nil)
+	if err != nil {
+		return nil, err
+	}
+	if code == http.StatusNotFound {
+		return nil, nil
+	}
+	if code < 200 || code >= 300 {
+		return nil, fmt.Errorf("chat: HTTP %d: %s", code, truncate(resp))
+	}
+	var msgs []ChatMessage
+	if err := json.Unmarshal(resp, &msgs); err != nil {
+		return nil, fmt.Errorf("chat: parse: %w", err)
+	}
+	return msgs, nil
 }
 
 // PostCoT submits a raw CoT XML event to the ingest endpoint. The server

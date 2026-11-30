@@ -72,7 +72,7 @@ func TestGetConfigEnvelopeAndRedirect(t *testing.T) {
 	defer front.Close()
 
 	c := New(front.URL, "ftk_test", "v0.1.0")
-	cfg, upd, found, err := c.GetConfig(context.Background())
+	cfg, upd, _, found, err := c.GetConfig(context.Background())
 	if err != nil {
 		t.Fatalf("GetConfig across redirect: %v", err)
 	}
@@ -101,7 +101,7 @@ func TestGetConfigAcceptsBareConfig(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := New(srv.URL, "ftk_test", "v0.1.0")
-	cfg, upd, found, err := c.GetConfig(context.Background())
+	cfg, upd, _, found, err := c.GetConfig(context.Background())
 	if err != nil || !found {
 		t.Fatalf("GetConfig bare: found=%v err=%v", found, err)
 	}
