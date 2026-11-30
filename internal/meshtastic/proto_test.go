@@ -144,6 +144,20 @@ func TestMeshPacketMarshalIDIsFixed32(t *testing.T) {
 	}
 }
 
+// Regression guard: unmarshalMeshPacket used to silently drop field 3
+// (channel), so every incoming packet read back as channel 0 regardless of
+// which index it actually arrived on — breaking per-channel-index routing.
+func TestMeshPacketUnmarshalChannel(t *testing.T) {
+	mp := &MeshPacket{Channel: 3, Decoded: &Data{Portnum: PortNumTextMessage, Payload: []byte("hi")}}
+	got, err := unmarshalMeshPacket(mp.Marshal())
+	if err != nil {
+		t.Fatalf("unmarshalMeshPacket: %v", err)
+	}
+	if got.Channel != 3 {
+		t.Errorf("channel = %d, want 3", got.Channel)
+	}
+}
+
 func TestDecodeUnknown(t *testing.T) {
 	// A fake "lora config" sub-message: region=3 (varint), name="US" (string).
 	var inner []byte

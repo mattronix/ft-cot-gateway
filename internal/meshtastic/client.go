@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -48,17 +49,29 @@ type PositionEvent struct {
 
 // TextEvent is emitted when a node sends a text message (GeoChat).
 type TextEvent struct {
-	Node Node
-	Text string
-	SNR  float32
-	RSSI int
-	Hops int
+	Node    Node
+	Text    string
+	Channel int32 // local channel INDEX this packet arrived on
+	SNR     float32
+	RSSI    int
+	Hops    int
+}
+
+// DeliveryEvent is emitted when the firmware returns a ROUTING-app ACK/NAK for
+// a packet we sent (correlated by RequestId == the id SendText returned). Ack is
+// true when the mesh confirmed delivery (routing error NONE); on failure Reason
+// carries the firmware's error string.
+type DeliveryEvent struct {
+	RequestId uint32
+	Ack       bool
+	Reason    string
 }
 
 // Handler receives translated mesh events.
 type Handler interface {
 	OnPosition(PositionEvent)
 	OnText(TextEvent)
+	OnDelivery(DeliveryEvent)
 }
 
 // Client manages a single connection to a Meshtastic node.
@@ -75,6 +88,19 @@ type Client struct {
 	moduleConfig map[string]any
 
 	writeMu sync.Mutex
+
+	// debug gates per-frame decode logging (every FromRadio packet, not just
+	// the ones that produce a text/position/nodeinfo event) — set live from
+	// the remote config's Debug flag, read on the hot decode path, hence
+	// atomic rather than the mu above (avoids taking that lock per-packet).
+	debug atomic.Bool
+}
+
+// SetDebug toggles per-frame decode logging live (called whenever the remote
+// config changes, so flipping Debug on/off from the admin UI takes effect on
+// the next frame — no reconnect needed).
+func (c *Client) SetDebug(on bool) {
+	c.debug.Store(on)
 }
 
 // sendFrame serializes writes to the transport.
@@ -125,9 +151,11 @@ func NewClient(cfg ConnConfig) (*Client, error) {
 	return c, nil
 }
 
-// SendText broadcasts a text message onto the mesh on the given channel index.
-// Used to relay FrostTak chat onto the mesh.
-func (c *Client) SendText(channel int32, text string) error {
+// SendText broadcasts a text message onto the mesh on the given channel index
+// and returns the packet id it was sent with. want_ack is set so the firmware
+// returns a ROUTING ACK/NAK correlated by that id (surfaced via Handler.
+// OnDelivery) — the caller uses it as proof of delivery onto the mesh.
+func (c *Client) SendText(channel int32, text string) (uint32, error) {
 	id := rand.Uint32()
 	if id == 0 {
 		id = 1
@@ -136,9 +164,13 @@ func (c *Client) SendText(channel int32, text string) error {
 		To:      0xffffffff,
 		Channel: uint32(channel),
 		ID:      id,
+		WantAck: true,
 		Decoded: &Data{Portnum: PortNumTextMessage, Payload: []byte(text)},
 	}
-	return c.sendFrame((&ToRadio{Packet: pkt}).Marshal())
+	if err := c.sendFrame((&ToRadio{Packet: pkt}).Marshal()); err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 // Close shuts the transport down.
@@ -254,25 +286,47 @@ func (c *Client) Run(ctx context.Context, h Handler) error {
 		if fr.Packet == nil || fr.Packet.Decoded == nil {
 			continue
 		}
+		if c.debug.Load() {
+			log.Printf("meshtastic: frame from=!%08x channel=%d portnum=%d payload=%dB hops=%d snr=%.1f rssi=%d",
+				fr.Packet.From, fr.Packet.Channel, fr.Packet.Decoded.Portnum, len(fr.Packet.Decoded.Payload),
+				fr.Packet.HopLimit, fr.Packet.RxSnr, fr.Packet.RxRssi)
+		}
 		c.handlePacket(fr.Packet, h)
 	}
 }
 
 func (c *Client) handlePacket(mp *MeshPacket, h Handler) {
+	d := mp.Decoded
+
+	// Routing ACK/NAK must be handled BEFORE the self-traffic filter below: for
+	// a broadcast want_ack, the firmware generates an implicit ACK whose `from`
+	// IS our own node, so the usual "ignore our own traffic" rule would discard
+	// the very proof-of-delivery we asked for.
+	if d.Portnum == PortNumRouting {
+		if code, ok := RoutingError(d.Payload); ok && d.RequestId != 0 {
+			h.OnDelivery(DeliveryEvent{
+				RequestId: d.RequestId,
+				Ack:       code == 0,
+				Reason:    RoutingErrorName(code),
+			})
+		}
+		return
+	}
+
 	my := c.MyNodeNum()
 	if mp.From == my && my != 0 {
 		return // ignore our own traffic
 	}
-	d := mp.Decoded
 	switch d.Portnum {
 	case PortNumTextMessage:
 		node := c.getOrCreate(mp.From)
 		h.OnText(TextEvent{
-			Node: *node,
-			Text: string(d.Payload),
-			SNR:  mp.RxSnr,
-			RSSI: int(mp.RxRssi),
-			Hops: int(mp.HopLimit),
+			Node:    *node,
+			Text:    string(d.Payload),
+			Channel: int32(mp.Channel),
+			SNR:     mp.RxSnr,
+			RSSI:    int(mp.RxRssi),
+			Hops:    int(mp.HopLimit),
 		})
 	case PortNumPosition:
 		pos, err := unmarshalPosition(d.Payload)

@@ -42,10 +42,43 @@ type gateway struct {
 
 	reconnect chan struct{}
 
-	// chatCursor is the sentAt of the newest FrostTak chat message already
-	// relayed onto the mesh. Starts at "now" on launch so a restart never
-	// replays chat history onto the radio.
-	chatCursor time.Time
+	// pendingAck correlates a mesh packet id (returned by SendText) to the
+	// FrostTak queue item id it carried, so a later ROUTING ACK/NAK can be
+	// reported as delivery proof for the right message. Entries self-expire
+	// (acks for broadcasts aren't guaranteed) so the map can't grow unbounded.
+	ackMu      sync.Mutex
+	pendingAck map[uint32]pendingAck
+}
+
+type pendingAck struct {
+	itemID string
+	at     time.Time
+}
+
+// ackTTL bounds how long we wait for a radio ACK before forgetting the mapping
+// (the message stays "delivered" server-side, just never upgraded to "acked").
+const ackTTL = 2 * time.Minute
+
+func (g *gateway) registerAck(packetID uint32, itemID string) {
+	g.ackMu.Lock()
+	defer g.ackMu.Unlock()
+	now := time.Now()
+	for id, e := range g.pendingAck {
+		if now.Sub(e.at) > ackTTL {
+			delete(g.pendingAck, id)
+		}
+	}
+	g.pendingAck[packetID] = pendingAck{itemID: itemID, at: now}
+}
+
+func (g *gateway) resolveAck(packetID uint32) (string, bool) {
+	g.ackMu.Lock()
+	defer g.ackMu.Unlock()
+	e, ok := g.pendingAck[packetID]
+	if ok {
+		delete(g.pendingAck, packetID)
+	}
+	return e.itemID, ok
 }
 
 func newGateway(local *config.Local, version string, dryRun bool, logBuf *logbuf.Buffer) *gateway {
@@ -62,7 +95,7 @@ func newGateway(local *config.Local, version string, dryRun bool, logBuf *logbuf
 		dryRun:     dryRun,
 		remote:     config.Defaults(),
 		reconnect:  make(chan struct{}, 1),
-		chatCursor: time.Now(),
+		pendingAck: make(map[uint32]pendingAck),
 	}
 }
 
@@ -121,11 +154,12 @@ func (g *gateway) logPushLoop(ctx context.Context) {
 	}
 }
 
-// chatPollLoop polls FrostTak for new chat on the configured room and relays
-// each message onto the mesh's configured TX channel. Best-effort: a failed
-// poll just retries next tick, and a send only happens while the radio is
-// connected (silently skipped otherwise rather than queued — chat is
-// best-effort, not guaranteed delivery).
+// chatPollLoop polls FrostTak's durable per-gateway chat queue and relays
+// each pending message onto the mesh's configured TX channel, acking only the
+// ones actually sent. A message the radio can't take right now (disconnected,
+// or the mesh send call itself fails) is simply left un-acked — it stays
+// queued server-side and is redelivered on the next poll, so "the radio was
+// offline for ten minutes" no longer means "those messages are gone".
 func (g *gateway) chatPollLoop(ctx context.Context) {
 	for {
 		interval := time.Duration(g.getRemote().HeartbeatSeconds) * time.Second
@@ -140,11 +174,7 @@ func (g *gateway) chatPollLoop(ctx context.Context) {
 			continue
 		}
 
-		g.connMu.Lock()
-		cursor := g.chatCursor
-		g.connMu.Unlock()
-
-		msgs, err := g.client.PollChat(ctx, r.CotRoom, cursor)
+		msgs, err := g.client.PollChat(ctx)
 		if err != nil {
 			log.Printf("chat: poll failed: %v", err)
 			continue
@@ -158,23 +188,30 @@ func (g *gateway) chatPollLoop(ctx context.Context) {
 		connected := g.connected
 		g.connMu.Unlock()
 
+		sent := make([]string, 0, len(msgs))
 		for _, m := range msgs {
-			if m.SentAt.After(cursor) {
-				cursor = m.SentAt
-			}
 			text := fmt.Sprintf("%s: %s", m.SenderCallsign, m.Text)
 			if !connected || mesh == nil {
-				log.Printf("chat: FrostTak->mesh: %s — dropped (radio not connected)", text)
+				log.Printf("chat: FrostTak->mesh: %s — radio not connected, leaving queued", text)
 				continue
 			}
-			log.Printf("chat: FrostTak->mesh: %s (channel=%d)", text, r.MeshTxChannel)
-			if err := mesh.SendText(r.MeshTxChannel, text); err != nil {
-				log.Printf("chat: send to mesh failed: %v", err)
+			log.Printf("chat: FrostTak->mesh: %s (channel=%d)", text, m.Index)
+			packetID, err := mesh.SendText(m.Index, text)
+			if err != nil {
+				log.Printf("chat: send to mesh failed, leaving queued: %v", err)
+				continue
+			}
+			// Map the radio packet id to this queue item so a later ROUTING
+			// ACK/NAK (OnDelivery) can be reported as end-to-end delivery proof.
+			g.registerAck(packetID, m.ID)
+			sent = append(sent, m.ID)
+		}
+
+		if len(sent) > 0 {
+			if err := g.client.AckChat(ctx, sent); err != nil {
+				log.Printf("chat: ack failed (message(s) will be redelivered and may double-send): %v", err)
 			}
 		}
-		g.connMu.Lock()
-		g.chatCursor = cursor
-		g.connMu.Unlock()
 	}
 }
 
@@ -243,6 +280,11 @@ func (g *gateway) configPollLoop(ctx context.Context) {
 		old := g.getRemote()
 		r := poll.Config
 		g.setRemote(r)
+		g.connMu.Lock()
+		if g.mesh != nil {
+			g.mesh.SetDebug(r.Debug)
+		}
+		g.connMu.Unlock()
 		if config.ConnectionChanged(old, r) {
 			log.Printf("config: connection settings changed (%s/%s -> %s/%s), reconnecting radio",
 				old.Connection, deviceDesc(old), r.Connection, deviceDesc(r))
@@ -391,6 +433,7 @@ func (g *gateway) meshLoop(ctx context.Context) {
 			continue
 		}
 
+		mc.SetDebug(r.Debug)
 		g.connMu.Lock()
 		g.mesh = mc
 		g.connMu.Unlock()
@@ -489,28 +532,62 @@ func (h *handler) OnPosition(ev meshtastic.PositionEvent) {
 	h.gw.emit(cot.BuildPLI(p))
 }
 
+// OnText forwards EVERY received mesh text to the server, which owns all
+// bridging policy (channel binding, scoping, relay to other gateways) and the
+// audit. The daemon deliberately keeps no routing logic — that kept the two
+// drifting out of sync — it's a dumb pipe that reports what it heard.
 func (h *handler) OnText(ev meshtastic.TextEvent) {
-	r := h.gw.getRemote()
-	cs := callsign(r.CallsignPrefix, ev.Node)
-	if !r.ChatEnabled {
-		log.Printf("chat: mesh->FrostTak: %s: %q — dropped (chat relay disabled)", cs, ev.Text)
+	shortName := ev.Node.ShortName
+	if shortName == "" {
+		shortName = ev.Node.Callsign
+	}
+	if shortName == "" {
+		shortName = ev.Node.ID
+	}
+	report := fttak.InboundReport{
+		Index:     ev.Channel,
+		Text:      ev.Text,
+		NodeId:    ev.Node.ID,
+		ShortName: shortName,
+		Lat:       ev.Node.LastLat,
+		Lon:       ev.Node.LastLon,
+		HasPos:    ev.Node.HasPos,
+		Snr:       ev.SNR,
+		Rssi:      ev.RSSI,
+		Hops:      ev.Hops,
+	}
+	if h.gw.dryRun {
+		log.Printf("chat: mesh->FrostTak (dry-run): index=%d %q from %s", ev.Channel, ev.Text, ev.Node.ID)
 		return
 	}
-	log.Printf("chat: mesh->FrostTak: %s: %q (room=%q, SNR %.1f RSSI %d hops %d)",
-		cs, ev.Text, r.CotRoom, ev.SNR, ev.RSSI, ev.Hops)
-	uid := meshUID(ev.Node.ID)
-	g := cot.GeoChat{
-		SenderUID:      uid,
-		SenderCallsign: cs,
-		Room:           r.CotRoom,
-		Lat:            ev.Node.LastLat,
-		Lon:            ev.Node.LastLon,
-		HasPos:         ev.Node.HasPos,
-		Text:           ev.Text,
-		Now:            time.Now(),
-		Stale:          time.Now().Add(24 * time.Hour),
+	outcome, err := h.gw.client.ReportInbound(context.Background(), report)
+	if err != nil {
+		log.Printf("chat: mesh->FrostTak report failed: %v", err)
+		return
 	}
-	h.gw.emit(cot.BuildGeoChat(g))
+	log.Printf("chat: mesh->FrostTak: index=%d %q from %s -> %s", ev.Channel, ev.Text, ev.Node.ID, outcome)
+}
+
+// OnDelivery relays a mesh ROUTING ACK/NAK to the server as end-to-end delivery
+// proof for the matching outbound message. Best-effort and off the read loop.
+func (h *handler) OnDelivery(ev meshtastic.DeliveryEvent) {
+	itemID, ok := h.gw.resolveAck(ev.RequestId)
+	if !ok {
+		return // not one of ours (or already expired)
+	}
+	result := fttak.DeliveryResult{Id: itemID, Ack: ev.Ack, Reason: ev.Reason}
+	if ev.Ack {
+		log.Printf("chat: mesh ACK for %s", itemID)
+	} else {
+		log.Printf("chat: mesh NAK for %s (%s)", itemID, ev.Reason)
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := h.gw.client.ReportDelivery(ctx, []fttak.DeliveryResult{result}); err != nil {
+			log.Printf("chat: delivery report failed: %v", err)
+		}
+	}()
 }
 
 // emit prints (dry run) or POSTs the CoT XML with retry/backoff.

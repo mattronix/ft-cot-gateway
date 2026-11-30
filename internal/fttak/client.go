@@ -308,23 +308,27 @@ func (c *Client) PushLogs(ctx context.Context, logs []byte) error {
 	return nil
 }
 
-// ChatMessage is one FrostTak GeoChat message pending relay onto the mesh.
+// ChatMessage is one FrostTak GeoChat message queued for relay onto the mesh.
+// Id identifies this specific queue row server-side — Ack it back once it has
+// actually been sent onto the radio. Index is the LOCAL channel index to send
+// it on — FrostTak already resolved which of this gateway's MeshChannels
+// bindings matches the message's channel identity, so the daemon doesn't
+// need its own copy of that routing logic.
 type ChatMessage struct {
+	ID             string    `json:"id"`
 	SenderCallsign string    `json:"senderCallsign"`
 	Text           string    `json:"text"`
 	SentAt         time.Time `json:"sentAt"`
+	Index          int32     `json:"index"`
 }
 
-// PollChat fetches new GeoChat messages posted to room since the given cursor
-// (zero time = "from now", returns none but still echoes a cursor), excluding
-// mesh-originated messages so a gateway never re-broadcasts its own relay.
-func (c *Client) PollChat(ctx context.Context, room string, since time.Time) ([]ChatMessage, error) {
-	q := neturl.Values{}
-	q.Set("room", room)
-	if !since.IsZero() {
-		q.Set("since", since.UTC().Format(time.RFC3339Nano))
-	}
-	code, resp, err := c.do(ctx, http.MethodGet, "/api/gateways/chat?"+q.Encode(), "", nil)
+// PollChat fetches this gateway's PENDING chat-queue items (server-side,
+// durable — see GatewayChatRelayService/GatewayEndpoints on FrostTak). Unlike
+// the old since-cursor design, items stay queued until explicitly Acked, so a
+// daemon restart or a disconnected radio never silently drops a message —
+// it's just redelivered on the next poll.
+func (c *Client) PollChat(ctx context.Context) ([]ChatMessage, error) {
+	code, resp, err := c.do(ctx, http.MethodGet, "/api/gateways/chat", "", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -339,6 +343,96 @@ func (c *Client) PollChat(ctx context.Context, room string, since time.Time) ([]
 		return nil, fmt.Errorf("chat: parse: %w", err)
 	}
 	return msgs, nil
+}
+
+// AckChat confirms the given chat-queue items were actually sent onto the
+// mesh radio — only then does FrostTak mark them delivered and stop
+// redelivering them on future polls.
+func (c *Client) AckChat(ctx context.Context, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	body, err := json.Marshal(struct {
+		Ids []string `json:"ids"`
+	}{Ids: ids})
+	if err != nil {
+		return err
+	}
+	code, resp, err := c.do(ctx, http.MethodPost, "/api/gateways/chat/ack", "application/json", body)
+	if err != nil {
+		return err
+	}
+	if code < 200 || code >= 300 {
+		return fmt.Errorf("chat ack: HTTP %d: %s", code, truncate(resp))
+	}
+	return nil
+}
+
+// InboundReport is one mesh text frame the daemon forwards for the server to
+// bridge (or log the drop of) and audit. Mirrors GatewayInboundRequest.
+type InboundReport struct {
+	Index     int32   `json:"index"`
+	Text      string  `json:"text"`
+	NodeId    string  `json:"nodeId"`
+	ShortName string  `json:"shortName"`
+	Lat       float64 `json:"lat"`
+	Lon       float64 `json:"lon"`
+	HasPos    bool    `json:"hasPos"`
+	Snr       float32 `json:"snr"`
+	Rssi      int     `json:"rssi"`
+	Hops      int     `json:"hops"`
+}
+
+// ReportInbound forwards one received mesh text frame to the server, which owns
+// all bridging policy (channel routing, scoping, audit). Returns the outcome so
+// the daemon can log locally whether it bridged.
+func (c *Client) ReportInbound(ctx context.Context, r InboundReport) (string, error) {
+	body, err := json.Marshal(r)
+	if err != nil {
+		return "", err
+	}
+	code, resp, err := c.do(ctx, http.MethodPost, "/api/gateways/inbound", "application/json", body)
+	if err != nil {
+		return "", err
+	}
+	if code < 200 || code >= 300 {
+		return "", fmt.Errorf("inbound: HTTP %d: %s", code, truncate(resp))
+	}
+	var out struct {
+		Outcome string `json:"outcome"`
+	}
+	_ = json.Unmarshal(resp, &out)
+	return out.Outcome, nil
+}
+
+// DeliveryResult is one radio-level ACK/NAK for a previously-sent outbound
+// message (Id is the queue item id). Mirrors GatewayChatDeliveryResult.
+type DeliveryResult struct {
+	Id     string `json:"id"`
+	Ack    bool   `json:"ack"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// ReportDelivery reports mesh ROUTING ACK/NAK results so the server can mark
+// outbound messages acked (end-to-end proof) or failed.
+func (c *Client) ReportDelivery(ctx context.Context, results []DeliveryResult) error {
+	if len(results) == 0 {
+		return nil
+	}
+	body, err := json.Marshal(struct {
+		Results []DeliveryResult `json:"results"`
+	}{Results: results})
+	if err != nil {
+		return err
+	}
+	code, resp, err := c.do(ctx, http.MethodPost, "/api/gateways/chat/delivery", "application/json", body)
+	if err != nil {
+		return err
+	}
+	if code < 200 || code >= 300 {
+		return fmt.Errorf("delivery: HTTP %d: %s", code, truncate(resp))
+	}
+	return nil
 }
 
 // PostCoT submits a raw CoT XML event to the ingest endpoint. The server

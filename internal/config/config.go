@@ -35,25 +35,50 @@ func LoadLocal(path string) (*Local, error) {
 	return &c, nil
 }
 
+// MeshChannelBinding maps one local Meshtastic channel index to a FrostTak
+// channel (the RBAC channel/team-colour the web admin already manages under
+// Access → Channels) and which direction(s) relay across it. Replaces the
+// old single fleet-wide MeshTxChannel/CotRoom pair, which could only ever
+// bridge ONE mesh channel and had no way to disable relay on a specific
+// index or to route by a shared channel identity across gateways — so chat
+// on index 0 at one gateway never reliably reached index 0 at another
+// unless they happened to agree on both index AND the (previously singular)
+// cotRoom string.
+type MeshChannelBinding struct {
+	Index    int32  `json:"index"`
+	Channel  string `json:"channel"`  // FrostTak channel/group name this index is bound to
+	RelayIn  bool   `json:"relayIn"`  // mesh (this index) -> FrostTak channel
+	RelayOut bool   `json:"relayOut"` // FrostTak channel -> mesh (this index)
+}
+
 // Remote is the operational config served by FrostTak at /api/gateways/config.
 // Pointers / explicit "Has" handling is avoided; zero values are backfilled by
 // ApplyDefaults so a 404/empty response still yields a usable config.
 type Remote struct {
-	Connection        string  `json:"connection"`        // "usb" | "tcp"
-	DevicePath        string  `json:"devicePath"`        // e.g. /dev/ttyUSB0 ("" = auto)
-	TCPHost           string  `json:"tcpHost"`           // for connection=="tcp"
-	TCPPort           int     `json:"tcpPort"`           // default 4403
-	Channel           *string `json:"channel"`           // informational; may be null
-	MeshTxChannel     int32   `json:"meshTxChannel"`     // mesh channel index FrostTak chat is sent out on
-	CotRoom           string  `json:"cotRoom"`           // GeoChat room mesh text is tagged with on FrostTak
-	CallsignPrefix    string  `json:"callsignPrefix"`    // e.g. "MESH-"
-	CotType           string  `json:"cotType"`           // e.g. "a-f-G-U-C"
-	StaleSeconds      int     `json:"staleSeconds"`      // PLI stale window
-	HeartbeatSeconds  int     `json:"heartbeatSeconds"`  // server heartbeat interval
-	ConfigPollSeconds int     `json:"configPollSeconds"` // remote-config poll interval
-	ChatEnabled       bool    `json:"chatEnabled"`       // relay mesh text <-> FrostTak GeoChat, both directions
-	GroupName         string  `json:"groupName"`         // CoT __group name
-	GroupRole         string  `json:"groupRole"`         // CoT __group role
+	Connection string  `json:"connection"` // "usb" | "tcp"
+	DevicePath string  `json:"devicePath"` // e.g. /dev/ttyUSB0 ("" = auto)
+	TCPHost    string  `json:"tcpHost"`    // for connection=="tcp"
+	TCPPort    int     `json:"tcpPort"`    // default 4403
+	Channel    *string `json:"channel"`    // informational; may be null
+	// MeshChannels maps each bridged local channel index to a FrostTak
+	// channel; a message's shared "channel" identity (not its raw index
+	// number) is what gets translated across gateways. An index with no
+	// entry here is never relayed in either direction.
+	MeshChannels      []MeshChannelBinding `json:"meshChannels"`
+	CallsignPrefix    string               `json:"callsignPrefix"`    // e.g. "MESH-"
+	CotType           string               `json:"cotType"`           // e.g. "a-f-G-U-C"
+	StaleSeconds      int                  `json:"staleSeconds"`      // PLI stale window
+	HeartbeatSeconds  int                  `json:"heartbeatSeconds"`  // server heartbeat interval
+	ConfigPollSeconds int                  `json:"configPollSeconds"` // remote-config poll interval
+	ChatEnabled       bool                 `json:"chatEnabled"`       // master relay switch; per-index RelayIn/RelayOut still apply
+	GroupName         string               `json:"groupName"`         // CoT __group name
+	GroupRole         string               `json:"groupRole"`         // CoT __group role
+	// Debug logs every decoded mesh frame (from/channel/portnum/length/
+	// snr/rssi/hops) at the default log level — otherwise only text/position/
+	// nodeinfo events get a line, making it hard to tell "nothing arrived"
+	// from "something arrived and was silently dropped". Off by default: a
+	// busy mesh would otherwise flood the daemon's pushed log.
+	Debug bool `json:"debug"`
 }
 
 // Defaults returns the baseline config used when the server has nothing for us.
@@ -64,8 +89,7 @@ func Defaults() Remote {
 		TCPHost:           "",
 		TCPPort:           4403,
 		Channel:           nil,
-		MeshTxChannel:     0,
-		CotRoom:           "All Chat Rooms",
+		MeshChannels:      []MeshChannelBinding{{Index: 0, Channel: "Cyan", RelayIn: true, RelayOut: true}},
 		CallsignPrefix:    "MESH-",
 		CotType:           "a-f-G-U-C",
 		StaleSeconds:      300,
@@ -74,6 +98,7 @@ func Defaults() Remote {
 		ChatEnabled:       true,
 		GroupName:         "Cyan",
 		GroupRole:         "Team Member",
+		Debug:             false,
 	}
 }
 
@@ -109,9 +134,20 @@ func (r *Remote) ApplyDefaults() {
 	if r.GroupRole == "" {
 		r.GroupRole = d.GroupRole
 	}
-	if r.CotRoom == "" {
-		r.CotRoom = d.CotRoom
+	if len(r.MeshChannels) == 0 {
+		r.MeshChannels = d.MeshChannels
 	}
+}
+
+// ChannelFor returns the binding for a given local channel index, and
+// whether one exists at all (an index with no binding is never relayed).
+func (r *Remote) ChannelFor(index int32) (MeshChannelBinding, bool) {
+	for _, b := range r.MeshChannels {
+		if b.Index == index {
+			return b, true
+		}
+	}
+	return MeshChannelBinding{}, false
 }
 
 // ConnectionChanged reports whether the transport-affecting settings differ

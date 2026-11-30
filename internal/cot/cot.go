@@ -89,6 +89,19 @@ type GeoChat struct {
 	Text           string
 	Now            time.Time
 	Stale          time.Time // typically now + 24h
+	// GatewayID identifies which ft-cot-gateway relayed this message onto
+	// FrostTak (its FrostTak Gateway row id, not secret). FrostTak's outbound
+	// chat relay uses it to skip echoing a message back onto the SAME mesh it
+	// came from, while still relaying it to every OTHER gateway. ATAK ignores
+	// this unknown detail element.
+	GatewayID string
+	// FtChannel is the FrostTak channel/team this message's local mesh index
+	// is bound to (config.MeshChannelBinding.Channel) — lets FrostTak route
+	// the outbound relay to the SAME channel identity on other gateways
+	// (translating index-to-index) instead of by raw index number, and tag
+	// the CoT's OutChannels for RBAC visibility. Empty when unbound (OnText
+	// already drops the message in that case and never calls BuildGeoChat).
+	FtChannel string
 }
 
 // BuildGeoChat renders a GeoChat CoT event, tagged to g.Room (default "All Chat Rooms").
@@ -117,6 +130,12 @@ func BuildGeoChat(g GeoChat) string {
 	fmt.Fprintf(&b, `<link uid="%s" type="a-f-G-U-C" relation="p-p"/>`, esc(g.SenderUID))
 	fmt.Fprintf(&b, `<remarks source="%s" to="%s" time="%s">%s</remarks>`,
 		esc(source), esc(room), now, esc(g.Text))
+	if g.GatewayID != "" {
+		fmt.Fprintf(&b, `<fttak_gateway id="%s"/>`, esc(g.GatewayID))
+	}
+	if g.FtChannel != "" {
+		fmt.Fprintf(&b, `<fttak_channel name="%s"/>`, esc(g.FtChannel))
+	}
 	b.WriteString(`</detail></event>`)
 	return b.String()
 }

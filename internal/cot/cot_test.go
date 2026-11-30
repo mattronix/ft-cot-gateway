@@ -87,6 +87,25 @@ func TestBuildGeoChatWellFormed(t *testing.T) {
 	}
 }
 
+func TestBuildGeoChatGatewayID(t *testing.T) {
+	out := BuildGeoChat(GeoChat{
+		SenderUID:      "meshtastic-!a4c138b4",
+		SenderCallsign: "MESH-Alice",
+		Text:           "hi",
+		Now:            fixedTime(),
+		Stale:          fixedTime().Add(24 * time.Hour),
+		GatewayID:      "gw_8f3a2",
+	})
+	if !strings.Contains(out, `<fttak_gateway id="gw_8f3a2"/>`) {
+		t.Errorf("expected fttak_gateway marker, got: %s", out)
+	}
+
+	noID := BuildGeoChat(GeoChat{SenderUID: "x", Text: "hi", Now: fixedTime(), Stale: fixedTime()})
+	if strings.Contains(noID, "fttak_gateway") {
+		t.Errorf("did not expect fttak_gateway marker when GatewayID is empty, got: %s", noID)
+	}
+}
+
 func TestNewUUIDFormat(t *testing.T) {
 	u := NewUUID()
 	if len(u) != 36 || strings.Count(u, "-") != 4 {

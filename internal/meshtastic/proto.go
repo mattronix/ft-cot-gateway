@@ -23,6 +23,7 @@ const (
 	PortNumTextMessage = 1  // TEXT_MESSAGE_APP
 	PortNumPosition    = 3  // POSITION_APP
 	PortNumNodeInfo    = 4  // NODEINFO_APP
+	PortNumRouting     = 5  // ROUTING_APP — carries ACK/NAK for a sent packet
 	PortNumTelemetry   = 67 // TELEMETRY_APP
 )
 
@@ -340,9 +341,9 @@ func unmarshalPosition(data []byte) (*Position, error) {
 }
 
 // MeshPacket: from = 1 (fixed32), to = 2 (fixed32), channel = 3 (uint32),
-// decoded = 4 (Data), rx_snr = 8 (float), hop_limit = 9 (uint32),
-// rx_rssi = 12 (int32), id = 6 (fixed32 — NOT varint; a wrong wire type here
-// makes the firmware reject the whole ToRadio as malformed).
+// decoded = 4 (Data), id = 6 (fixed32 — NOT varint; a wrong wire type here
+// makes the firmware reject the whole ToRadio as malformed), rx_snr = 8 (float),
+// hop_limit = 9 (uint32), want_ack = 10 (bool), rx_rssi = 12 (int32).
 type MeshPacket struct {
 	From     uint32
 	To       uint32
@@ -354,6 +355,10 @@ type MeshPacket struct {
 	// fields used when sending text back to the mesh (unused by gateway core)
 	Channel uint32
 	ID      uint32
+	// WantAck asks the firmware to return a ROUTING-app ACK/NAK (correlated by
+	// our packet id) once the message is delivered (or fails) — our proof of
+	// delivery onto the mesh.
+	WantAck bool
 }
 
 func (m *MeshPacket) Marshal() []byte {
@@ -378,7 +383,57 @@ func (m *MeshPacket) Marshal() []byte {
 		b = protowire.AppendTag(b, 6, protowire.Fixed32Type)
 		b = protowire.AppendFixed32(b, m.ID)
 	}
+	if m.WantAck {
+		b = protowire.AppendTag(b, 10, protowire.VarintType)
+		b = protowire.AppendVarint(b, 1)
+	}
 	return b
+}
+
+// RoutingError decodes a ROUTING-app payload's error_reason (field 3, varint).
+// 0 (NONE) means the firmware is acknowledging delivery; non-zero is a failure
+// code. The second return is false when the payload carries no error_reason
+// (e.g. a route-discovery packet, not an ACK/NAK), which we ignore.
+func RoutingError(payload []byte) (int32, bool) {
+	fields, err := wireFields(payload)
+	if err != nil {
+		return 0, false
+	}
+	for _, f := range fields {
+		if f.num == 3 && f.typ == protowire.VarintType {
+			return int32(f.varint), true
+		}
+	}
+	return 0, false
+}
+
+// RoutingErrorName maps the Routing.Error enum to a short reason string for the
+// delivery audit (only the codes we're likely to surface; others fall through).
+func RoutingErrorName(code int32) string {
+	switch code {
+	case 0:
+		return "ok"
+	case 1:
+		return "no route"
+	case 2:
+		return "got nak"
+	case 3:
+		return "timeout"
+	case 4:
+		return "no interface"
+	case 5:
+		return "max retransmit"
+	case 6:
+		return "no channel"
+	case 7:
+		return "too large"
+	case 8:
+		return "no response"
+	case 9:
+		return "duty cycle limit"
+	default:
+		return "error " + strconv.Itoa(int(code))
+	}
 }
 
 func unmarshalMeshPacket(data []byte) (*MeshPacket, error) {
@@ -396,6 +451,16 @@ func unmarshalMeshPacket(data []byte) (*MeshPacket, error) {
 		case 2:
 			if f.typ == protowire.Fixed32Type {
 				m.To = f.fix32
+			}
+		case 3:
+			// The channel INDEX the radio locally matched this packet to
+			// (it already resolved which of its own channels decrypted it
+			// before handing the packet up to us) — NOT a channel hash.
+			// Was previously unhandled here, so every incoming packet read
+			// back as channel 0 regardless of which index it actually
+			// arrived on, breaking any routing keyed off it.
+			if f.typ == protowire.VarintType {
+				m.Channel = uint32(f.varint)
 			}
 		case 4:
 			if f.typ == protowire.BytesType {
@@ -422,10 +487,13 @@ func unmarshalMeshPacket(data []byte) (*MeshPacket, error) {
 	return m, nil
 }
 
-// Data: portnum = 1 (enum/varint), payload = 2 (bytes).
+// Data: portnum = 1 (enum/varint), payload = 2 (bytes), request_id = 6 (fixed32).
 type Data struct {
 	Portnum int32
 	Payload []byte
+	// RequestId is set on a ROUTING-app ACK/NAK and equals the id of the packet
+	// being acknowledged — how we correlate a delivery result to what we sent.
+	RequestId uint32
 }
 
 func (d *Data) Marshal() []byte {
@@ -456,6 +524,10 @@ func unmarshalData(data []byte) (*Data, error) {
 		case 2:
 			if f.typ == protowire.BytesType {
 				d.Payload = f.bytes
+			}
+		case 6:
+			if f.typ == protowire.Fixed32Type {
+				d.RequestId = f.fix32
 			}
 		}
 	}
