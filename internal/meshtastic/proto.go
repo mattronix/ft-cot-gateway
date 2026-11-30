@@ -188,11 +188,45 @@ func unmarshalNodeInfo(data []byte) (*NodeInfo, error) {
 	return ni, nil
 }
 
-// User: id = 1 (string), long_name = 2 (string), short_name = 3 (string).
+// User: id=1, long_name=2, short_name=3, macaddr=4, hw_model=5 (enum),
+// is_licensed=6, role=7 (enum), public_key=8, is_unmessagable=9.
 type User struct {
 	ID        string
 	LongName  string
 	ShortName string
+	HwModel   int32
+	Role      int32
+	PublicKey []byte
+}
+
+// MarshalUser encodes a User protobuf (for NODEINFO re-announcement).
+func (u *User) MarshalUser() []byte {
+	var b []byte
+	if u.ID != "" {
+		b = protowire.AppendTag(b, 1, protowire.BytesType)
+		b = protowire.AppendString(b, u.ID)
+	}
+	if u.LongName != "" {
+		b = protowire.AppendTag(b, 2, protowire.BytesType)
+		b = protowire.AppendString(b, u.LongName)
+	}
+	if u.ShortName != "" {
+		b = protowire.AppendTag(b, 3, protowire.BytesType)
+		b = protowire.AppendString(b, u.ShortName)
+	}
+	if u.HwModel != 0 {
+		b = protowire.AppendTag(b, 5, protowire.VarintType)
+		b = protowire.AppendVarint(b, uint64(u.HwModel))
+	}
+	if u.Role != 0 {
+		b = protowire.AppendTag(b, 7, protowire.VarintType)
+		b = protowire.AppendVarint(b, uint64(u.Role))
+	}
+	if len(u.PublicKey) > 0 {
+		b = protowire.AppendTag(b, 8, protowire.BytesType)
+		b = protowire.AppendBytes(b, u.PublicKey)
+	}
+	return b
 }
 
 func unmarshalUser(data []byte) (*User, error) {
@@ -202,16 +236,25 @@ func unmarshalUser(data []byte) (*User, error) {
 		return nil, err
 	}
 	for _, f := range fields {
-		if f.typ != protowire.BytesType {
-			continue
-		}
-		switch f.num {
-		case 1:
-			u.ID = string(f.bytes)
-		case 2:
-			u.LongName = string(f.bytes)
-		case 3:
-			u.ShortName = string(f.bytes)
+		switch f.typ {
+		case protowire.BytesType:
+			switch f.num {
+			case 1:
+				u.ID = string(f.bytes)
+			case 2:
+				u.LongName = string(f.bytes)
+			case 3:
+				u.ShortName = string(f.bytes)
+			case 8:
+				u.PublicKey = append([]byte(nil), f.bytes...)
+			}
+		case protowire.VarintType:
+			switch f.num {
+			case 5:
+				u.HwModel = int32(f.varint)
+			case 7:
+				u.Role = int32(f.varint)
+			}
 		}
 	}
 	return u, nil
@@ -310,6 +353,22 @@ type Position struct {
 	HasLat     bool
 	HasLon     bool
 	HasAlt     bool
+}
+
+// MarshalPosition encodes a Position protobuf (mesh→mesh relay).
+// Meshtastic: latitude_i=1 (sfixed32, 1e7), longitude_i=2 (sfixed32, 1e7),
+// altitude=3 (int32). lat/lon are degrees; alt meters.
+func MarshalPosition(lat, lon, alt float64, hasAlt bool) []byte {
+	var b []byte
+	b = protowire.AppendTag(b, 1, protowire.Fixed32Type)
+	b = protowire.AppendFixed32(b, uint32(int32(lat*1e7)))
+	b = protowire.AppendTag(b, 2, protowire.Fixed32Type)
+	b = protowire.AppendFixed32(b, uint32(int32(lon*1e7)))
+	if hasAlt {
+		b = protowire.AppendTag(b, 3, protowire.VarintType)
+		b = protowire.AppendVarint(b, uint64(int64(alt)))
+	}
+	return b
 }
 
 func unmarshalPosition(data []byte) (*Position, error) {

@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"log"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -132,6 +134,7 @@ func (g *gateway) Run(ctx context.Context) error {
 		go g.heartbeatLoop(ctx)
 		go g.logPushLoop(ctx)
 		go g.chatPollLoop(ctx)
+		go g.redistributeLoop(ctx)
 	}
 
 	g.meshLoop(ctx)
@@ -503,6 +506,53 @@ func (g *gateway) meshLoop(ctx context.Context) {
 	}
 }
 
+// redistributeLoop periodically pulls the server's central Meshtastic node DB
+// and re-announces learned nodes onto this gateway's mesh (NODEINFO broadcast),
+// so a node heard by one gateway becomes known across the whole fleet + every
+// mesh. Best-effort; each learned node is re-announced on channel 0.
+func (g *gateway) redistributeLoop(ctx context.Context) {
+	for {
+		if !sleepCtx(ctx, 10*time.Minute) {
+			return
+		}
+		nodes, err := g.client.MeshNodes(ctx)
+		if err != nil {
+			log.Printf("nodedb: fetch failed: %v", err)
+			continue
+		}
+		g.connMu.Lock()
+		mesh := g.mesh
+		connected := g.connected
+		g.connMu.Unlock()
+		if !connected || mesh == nil {
+			continue
+		}
+		for _, n := range nodes {
+			if n.Id == "" {
+				continue
+			}
+			var pub []byte
+			if n.PublicKey != "" {
+				if b, err := base64.StdEncoding.DecodeString(n.PublicKey); err == nil {
+					pub = b
+				}
+			}
+			hw, _ := strconv.ParseInt(n.HwModel, 10, 32)
+			role, _ := strconv.ParseInt(n.Role, 10, 32)
+			if _, err := mesh.SendNodeInfo(0, meshtastic.User{
+				ID:        n.Id,
+				LongName:  n.LongName,
+				ShortName: n.ShortName,
+				HwModel:   int32(hw),
+				Role:      int32(role),
+				PublicKey: pub,
+			}); err != nil {
+				log.Printf("nodedb: re-announce %s failed: %v", n.Id, err)
+			}
+		}
+	}
+}
+
 // ----- event handler: mesh -> CoT -> FrostTak -----
 
 type handler struct {
@@ -529,7 +579,32 @@ func (h *handler) OnPosition(ev meshtastic.PositionEvent) {
 		Now:        time.Now(),
 		Stale:      time.Now().Add(time.Duration(r.StaleSeconds) * time.Second),
 	}
-	h.gw.emit(cot.BuildPLI(p))
+
+	xml := cot.BuildPLI(p)
+	if h.gw.dryRun {
+		h.gw.emit(xml)
+		return
+	}
+	ok := h.gw.emit(xml)
+	// Proof-of-delivery + full audit: report EVERY position in/out. Positions
+	// are bridged to ATAK as PLI; bridged reflects the CoT POST succeeding.
+	h.gw.reportAudit(fttak.InboundReport{
+		Index:       ev.Channel,
+		MessageType: "position",
+		NodeId:      ev.Node.ID,
+		ShortName:   callsign(r.CallsignPrefix, ev.Node),
+		Lat:         ev.Lat,
+		Lon:         ev.Lon,
+		HasPos:      true,
+		Snr:         ev.SNR,
+		Rssi:        ev.RSSI,
+		Hops:        ev.Hops,
+		PacketId:    strconv.FormatUint(uint64(ev.PacketID), 10),
+		AuditOnly:   true,
+		Bridged:     ok,
+		Outcome:     outcome(ok, "bridged", "failed"),
+		CotUid:      uid,
+	})
 }
 
 // OnText forwards EVERY received mesh text to the server, which owns all
@@ -545,16 +620,18 @@ func (h *handler) OnText(ev meshtastic.TextEvent) {
 		shortName = ev.Node.ID
 	}
 	report := fttak.InboundReport{
-		Index:     ev.Channel,
-		Text:      ev.Text,
-		NodeId:    ev.Node.ID,
-		ShortName: shortName,
-		Lat:       ev.Node.LastLat,
-		Lon:       ev.Node.LastLon,
-		HasPos:    ev.Node.HasPos,
-		Snr:       ev.SNR,
-		Rssi:      ev.RSSI,
-		Hops:      ev.Hops,
+		Index:       ev.Channel,
+		MessageType: "chat",
+		PacketId:    strconv.FormatUint(uint64(ev.PacketID), 10),
+		Text:        ev.Text,
+		NodeId:      ev.Node.ID,
+		ShortName:   shortName,
+		Lat:         ev.Node.LastLat,
+		Lon:         ev.Node.LastLon,
+		HasPos:      ev.Node.HasPos,
+		Snr:         ev.SNR,
+		Rssi:        ev.RSSI,
+		Hops:        ev.Hops,
 	}
 	if h.gw.dryRun {
 		log.Printf("chat: mesh->FrostTak (dry-run): index=%d %q from %s", ev.Channel, ev.Text, ev.Node.ID)
@@ -566,6 +643,55 @@ func (h *handler) OnText(ev meshtastic.TextEvent) {
 		return
 	}
 	log.Printf("chat: mesh->FrostTak: index=%d %q from %s -> %s", ev.Channel, ev.Text, ev.Node.ID, outcome)
+}
+
+// OnNodeInfo reports a node-identity announce (NODEINFO_APP). Not bridged to
+// output; tracked so every meshtastic message in is visible. Node DB is updated
+// inside the meshtastic client.
+func (h *handler) OnNodeInfo(ev meshtastic.NodeInfoEvent) {
+	if h.gw.dryRun {
+		log.Printf("nodeinfo: mesh->FrostTak (dry-run): %s %q", ev.Node.ID, ev.Node.Callsign)
+		return
+	}
+	h.gw.reportAudit(fttak.InboundReport{
+		Index:       ev.Channel,
+		MessageType: "nodeinfo",
+		NodeId:      ev.Node.ID,
+		ShortName:   ev.Node.ShortName,
+		PacketId:    strconv.FormatUint(uint64(ev.PacketID), 10),
+		Snr:         ev.SNR,
+		Rssi:        ev.RSSI,
+		Hops:        ev.Hops,
+		AuditOnly:   true,
+		Bridged:     false,
+		Outcome:     "not-bridged",
+		Text:        ev.Node.Callsign,
+		NodeNum:     strconv.FormatUint(uint64(ev.Node.Num), 10),
+		HwModel:     strconv.FormatInt(int64(ev.Node.HwModel), 10),
+		Role:        strconv.FormatInt(int64(ev.Node.Role), 10),
+		PublicKey:   base64.StdEncoding.EncodeToString(ev.Node.PublicKey),
+	})
+}
+
+// OnTelemetry reports a telemetry frame (TELEMETRY_APP). Not bridged to chat;
+// tracked so every meshtastic message in is visible. Battery updates the node.
+func (h *handler) OnTelemetry(ev meshtastic.TelemetryEvent) {
+	if h.gw.dryRun {
+		return
+	}
+	h.gw.reportAudit(fttak.InboundReport{
+		Index:       ev.Channel,
+		MessageType: "telemetry",
+		NodeId:      ev.Node.ID,
+		ShortName:   ev.Node.ShortName,
+		PacketId:    strconv.FormatUint(uint64(ev.PacketID), 10),
+		Snr:         ev.SNR,
+		Rssi:        ev.RSSI,
+		Hops:        ev.Hops,
+		AuditOnly:   true,
+		Bridged:     false,
+		Outcome:     "not-bridged",
+	})
 }
 
 // OnDelivery relays a mesh ROUTING ACK/NAK to the server as end-to-end delivery
@@ -590,11 +716,12 @@ func (h *handler) OnDelivery(ev meshtastic.DeliveryEvent) {
 	}()
 }
 
-// emit prints (dry run) or POSTs the CoT XML with retry/backoff.
-func (g *gateway) emit(xml string) {
+// emit prints (dry run) or POSTs the CoT XML with retry/backoff. Returns
+// whether the event was accepted (proof-of-delivery for mesh->ATAK).
+func (g *gateway) emit(xml string) bool {
 	if g.dryRun {
 		fmt.Println(xml)
-		return
+		return true
 	}
 	ctx := context.Background()
 	backoff := 1 * time.Second
@@ -602,13 +729,35 @@ func (g *gateway) emit(xml string) {
 		err := g.client.PostCoT(ctx, xml)
 		if err == nil {
 			log.Printf("cot: accepted (%d bytes)", len(xml))
-			return
+			return true
 		}
 		log.Printf("cot: post failed (attempt %d): %v", attempt+1, err)
 		time.Sleep(backoff)
 		backoff = nextBackoff(backoff, 30*time.Second)
 	}
 	log.Printf("cot: giving up after retries, dropping event")
+	return false
+}
+
+// reportAudit sends a best-effort audit-only inbound report (non-chat mesh
+// traffic + delivery proof for bridged non-chat). Failures are logged, never
+// block the read loop, and are not retried — chat has its own durable path.
+func (g *gateway) reportAudit(r fttak.InboundReport) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if _, err := g.client.ReportInbound(ctx, r); err != nil {
+			log.Printf("audit: report failed (%s %s): %v", r.MessageType, r.NodeId, err)
+		}
+	}()
+}
+
+// outcome returns okStr when ok is true else failStr.
+func outcome(ok bool, okStr, failStr string) string {
+	if ok {
+		return okStr
+	}
+	return failStr
 }
 
 // ----- helpers -----

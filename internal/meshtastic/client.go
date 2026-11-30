@@ -25,6 +25,9 @@ type Node struct {
 	HasPos    bool
 	Battery   int
 	HasBatt   bool
+	HwModel   int32  // Meshtastic hw_model enum (0 unknown)
+	Role      int32  // Meshtastic role enum
+	PublicKey []byte // advertised PKI public key (nil if none)
 }
 
 // ConnConfig describes how to reach the node.
@@ -45,16 +48,42 @@ type PositionEvent struct {
 	SNR      float32
 	RSSI     int
 	Hops     int
+	PacketID uint32
+	Channel  int32
 }
 
 // TextEvent is emitted when a node sends a text message (GeoChat).
 type TextEvent struct {
-	Node    Node
-	Text    string
-	Channel int32 // local channel INDEX this packet arrived on
-	SNR     float32
-	RSSI    int
-	Hops    int
+	Node     Node
+	Text     string
+	Channel  int32  // local channel INDEX this packet arrived on
+	PacketID uint32 // Meshtastic packet id (for proof-of-delivery correlation)
+	SNR      float32
+	RSSI     int
+	Hops     int
+}
+
+// NodeInfoEvent is emitted when a node announces its identity (NODEINFO_APP).
+type NodeInfoEvent struct {
+	Node     Node
+	PacketID uint32
+	SNR      float32
+	RSSI     int
+	Hops     int
+	Channel  int32
+}
+
+// TelemetryEvent is emitted when a node sends telemetry (TELEMETRY_APP).
+type TelemetryEvent struct {
+	Node     Node
+	PacketID uint32
+	SNR      float32
+	RSSI     int
+	Hops     int
+	Channel  int32
+	Battery  int
+	HasBatt  bool
+	RawLen   int
 }
 
 // DeliveryEvent is emitted when the firmware returns a ROUTING-app ACK/NAK for
@@ -72,6 +101,8 @@ type Handler interface {
 	OnPosition(PositionEvent)
 	OnText(TextEvent)
 	OnDelivery(DeliveryEvent)
+	OnNodeInfo(NodeInfoEvent)
+	OnTelemetry(TelemetryEvent)
 }
 
 // Client manages a single connection to a Meshtastic node.
@@ -166,6 +197,45 @@ func (c *Client) SendText(channel int32, text string) (uint32, error) {
 		ID:      id,
 		WantAck: true,
 		Decoded: &Data{Portnum: PortNumTextMessage, Payload: []byte(text)},
+	}
+	if err := c.sendFrame((&ToRadio{Packet: pkt}).Marshal()); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+// SendNodeInfo re-announces a node's identity onto the mesh (NODEINFO_APP
+// broadcast on the given channel). Used to redistribute centrally-learned
+// nodes onto this gateway's mesh. Returns the packet id.
+func (c *Client) SendNodeInfo(channel int32, u User) (uint32, error) {
+	id := rand.Uint32()
+	if id == 0 {
+		id = 1
+	}
+	pkt := &MeshPacket{
+		To:      0xffffffff,
+		Channel: uint32(channel),
+		ID:      id,
+		Decoded: &Data{Portnum: PortNumNodeInfo, Payload: u.MarshalUser()},
+	}
+	if err := c.sendFrame((&ToRadio{Packet: pkt}).Marshal()); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+// SendPosition relays a position onto the mesh (POSITION_APP broadcast on the
+// given channel) — mesh→mesh location bridging. Returns the packet id.
+func (c *Client) SendPosition(channel int32, lat, lon, alt float64, hasAlt bool) (uint32, error) {
+	id := rand.Uint32()
+	if id == 0 {
+		id = 1
+	}
+	pkt := &MeshPacket{
+		To:      0xffffffff,
+		Channel: uint32(channel),
+		ID:      id,
+		Decoded: &Data{Portnum: PortNumPosition, Payload: MarshalPosition(lat, lon, alt, hasAlt)},
 	}
 	if err := c.sendFrame((&ToRadio{Packet: pkt}).Marshal()); err != nil {
 		return 0, err
@@ -321,12 +391,13 @@ func (c *Client) handlePacket(mp *MeshPacket, h Handler) {
 	case PortNumTextMessage:
 		node := c.getOrCreate(mp.From)
 		h.OnText(TextEvent{
-			Node:    *node,
-			Text:    string(d.Payload),
-			Channel: int32(mp.Channel),
-			SNR:     mp.RxSnr,
-			RSSI:    int(mp.RxRssi),
-			Hops:    int(mp.HopLimit),
+			Node:     *node,
+			Text:     string(d.Payload),
+			Channel:  int32(mp.Channel),
+			PacketID: mp.ID,
+			SNR:      mp.RxSnr,
+			RSSI:     int(mp.RxRssi),
+			Hops:     int(mp.HopLimit),
 		})
 	case PortNumPosition:
 		pos, err := unmarshalPosition(d.Payload)
@@ -339,15 +410,17 @@ func (c *Client) handlePacket(mp *MeshPacket, h Handler) {
 			return
 		}
 		h.OnPosition(PositionEvent{
-			Node:    *node,
-			Lat:     node.LastLat,
-			Lon:     node.LastLon,
-			Alt:     node.LastAlt,
-			Battery: node.Battery,
-			HasBatt: node.HasBatt,
-			SNR:     mp.RxSnr,
-			RSSI:    int(mp.RxRssi),
-			Hops:    int(mp.HopLimit),
+			Node:     *node,
+			Lat:      node.LastLat,
+			Lon:      node.LastLon,
+			Alt:      node.LastAlt,
+			Battery:  node.Battery,
+			HasBatt:  node.HasBatt,
+			SNR:      mp.RxSnr,
+			RSSI:     int(mp.RxRssi),
+			Hops:     int(mp.HopLimit),
+			PacketID: mp.ID,
+			Channel:  int32(mp.Channel),
 		})
 	case PortNumNodeInfo:
 		user, err := unmarshalUser(d.Payload)
@@ -356,14 +429,37 @@ func (c *Client) handlePacket(mp *MeshPacket, h Handler) {
 			return
 		}
 		c.updateUser(mp.From, user)
+		h.OnNodeInfo(NodeInfoEvent{
+			Node:     *c.getOrCreate(mp.From),
+			PacketID: mp.ID,
+			SNR:      mp.RxSnr,
+			RSSI:     int(mp.RxRssi),
+			Hops:     int(mp.HopLimit),
+			Channel:  int32(mp.Channel),
+		})
 	case PortNumTelemetry:
 		tel, err := UnmarshalTelemetry(d.Payload)
 		if err != nil {
 			return
 		}
+		hadBatt := false
+		batt := 0
 		if tel.HasBattery {
 			c.updateBattery(mp.From, tel.BatteryLevel)
+			hadBatt = true
+			batt = tel.BatteryLevel
 		}
+		h.OnTelemetry(TelemetryEvent{
+			Node:     *c.getOrCreate(mp.From),
+			PacketID: mp.ID,
+			SNR:      mp.RxSnr,
+			RSSI:     int(mp.RxRssi),
+			Hops:     int(mp.HopLimit),
+			Channel:  int32(mp.Channel),
+			Battery:  batt,
+			HasBatt:  hadBatt,
+			RawLen:   len(d.Payload),
+		})
 	}
 }
 
@@ -500,6 +596,11 @@ func (c *Client) updateUser(num uint32, u *User) {
 	}
 	if u.ShortName != "" {
 		n.ShortName = u.ShortName
+	}
+	n.HwModel = u.HwModel
+	n.Role = u.Role
+	if len(u.PublicKey) > 0 {
+		n.PublicKey = append([]byte(nil), u.PublicKey...)
 	}
 }
 

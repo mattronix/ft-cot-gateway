@@ -381,6 +381,29 @@ type InboundReport struct {
 	Snr       float32 `json:"snr"`
 	Rssi      int     `json:"rssi"`
 	Hops      int     `json:"hops"`
+	// MessageType is the kind of mesh traffic: chat | position | nodeinfo |
+	// telemetry | unknown. Empty defaults to chat server-side.
+	MessageType string `json:"messageType,omitempty"`
+	// PacketId is the Meshtastic packet id (as a string), for proof-of-delivery correlation.
+	PacketId string `json:"packetId,omitempty"`
+	// AuditOnly marks a non-bridged / already-handled event recorded for the
+	// full in/out audit; the server logs it without re-bridging.
+	AuditOnly bool `json:"auditOnly,omitempty"`
+	// Bridged + Outcome + Detail report what happened on a bridged event.
+	Bridged     bool   `json:"bridged,omitempty"`
+	Outcome     string `json:"outcome,omitempty"`
+	Detail      string `json:"detail,omitempty"`
+	CotUid      string `json:"cotUid,omitempty"`
+	Channel     string `json:"channel,omitempty"`
+	OutChannels string `json:"outChannels,omitempty"`
+	// NodeNum is the raw Meshtastic node number (string) for central node DB.
+	NodeNum string `json:"nodeNum,omitempty"`
+	// HwModel + Role + PublicKey learn the node identity for central node DB + redistribution.
+	HwModel   string   `json:"hwModel,omitempty"`
+	Role      string   `json:"role,omitempty"`
+	PublicKey string   `json:"publicKey,omitempty"`
+	Alt       *float64 `json:"alt,omitempty"`
+	Battery   *int     `json:"battery,omitempty"`
 }
 
 // ReportInbound forwards one received mesh text frame to the server, which owns
@@ -403,6 +426,44 @@ func (c *Client) ReportInbound(ctx context.Context, r InboundReport) (string, er
 	}
 	_ = json.Unmarshal(resp, &out)
 	return out.Outcome, nil
+}
+
+// MeshNode is one entry in the server's central Meshtastic node database,
+// returned for redistribution to every gateway. Mirrors MeshtasticNode.
+type MeshNode struct {
+	Id              string   `json:"id"`
+	NodeNum         string   `json:"nodeNum"`
+	LongName        string   `json:"longName"`
+	ShortName       string   `json:"shortName"`
+	HwModel         string   `json:"hwModel"`
+	Role            string   `json:"role"`
+	PublicKey       string   `json:"publicKey"`
+	Lat             *float64 `json:"lat"`
+	Lon             *float64 `json:"lon"`
+	Alt             *float64 `json:"alt"`
+	Battery         *int     `json:"battery"`
+	Snr             *float32 `json:"snr"`
+	Rssi            *int     `json:"rssi"`
+	SourceGatewayId string   `json:"sourceGatewayId"`
+}
+
+// MeshNodes fetches the full shared Meshtastic node DB for redistribution.
+func (c *Client) MeshNodes(ctx context.Context) ([]MeshNode, error) {
+	code, resp, err := c.do(ctx, http.MethodGet, "/api/gateways/mesh-nodes", "", nil)
+	if err != nil {
+		return nil, err
+	}
+	if code == http.StatusNotFound {
+		return nil, nil
+	}
+	if code < 200 || code >= 300 {
+		return nil, fmt.Errorf("mesh-nodes: HTTP %d: %s", code, truncate(resp))
+	}
+	var nodes []MeshNode
+	if err := json.Unmarshal(resp, &nodes); err != nil {
+		return nil, fmt.Errorf("mesh-nodes: parse: %w", err)
+	}
+	return nodes, nil
 }
 
 // DeliveryResult is one radio-level ACK/NAK for a previously-sent outbound
