@@ -13,6 +13,7 @@ import (
 	"github.com/mattronix/ft-cot-gateway/internal/cot"
 	"github.com/mattronix/ft-cot-gateway/internal/fttak"
 	"github.com/mattronix/ft-cot-gateway/internal/meshtastic"
+	"github.com/mattronix/ft-cot-gateway/internal/selfupdate"
 )
 
 // gateway owns the full runtime: remote-config polling, heartbeats, and the
@@ -32,6 +33,11 @@ type gateway struct {
 	connected bool
 	lastError string
 
+	// Self-update bookkeeping (guarded by connMu, reported via heartbeat).
+	updateStatus      string
+	lastUpdateVersion string
+	lastUpdateAt      time.Time
+
 	reconnect chan struct{}
 }
 
@@ -42,7 +48,7 @@ func newGateway(local *config.Local, version string, dryRun bool) *gateway {
 	}
 	return &gateway{
 		local:     local,
-		client:    fttak.New(local.Server, local.APIKey),
+		client:    fttak.New(local.Server, local.APIKey, version),
 		version:   version,
 		host:      host,
 		dryRun:    dryRun,
@@ -66,11 +72,12 @@ func (g *gateway) setRemote(r config.Remote) {
 // Run starts the gateway and blocks until ctx is cancelled.
 func (g *gateway) Run(ctx context.Context) error {
 	// Fetch initial remote config (best-effort).
-	if r, found, err := g.client.GetConfig(ctx); err != nil {
+	if r, upd, found, err := g.client.GetConfig(ctx); err != nil {
 		log.Printf("config: initial fetch failed, using defaults: %v", err)
 	} else {
 		g.setRemote(r)
 		log.Printf("config: loaded (found=%v) connection=%s device=%s", found, r.Connection, deviceDesc(r))
+		g.maybeSelfUpdate(ctx, upd) // may replace the binary and exit
 	}
 
 	if !g.dryRun {
@@ -112,11 +119,12 @@ func (g *gateway) configPollLoop(ctx context.Context) {
 		if !sleepCtx(ctx, interval) {
 			return
 		}
-		r, found, err := g.client.GetConfig(ctx)
+		r, upd, found, err := g.client.GetConfig(ctx)
 		if err != nil {
 			log.Printf("config: poll failed: %v", err)
 			continue
 		}
+		g.maybeSelfUpdate(ctx, upd) // may replace the binary and exit
 		if !found {
 			continue
 		}
@@ -159,7 +167,58 @@ func (g *gateway) heartbeatDetail() fttak.HeartbeatDetail {
 		Nodes:      nodes,
 		Connected:  g.connected,
 		LastError:  g.lastError,
+		Update:     g.updateStatus,
 	}
+}
+
+// maybeSelfUpdate acts on a server update instruction: if it names a different
+// version than ours, download + verify + swap the binary and exit so systemd
+// relaunches the new build. A given target is retried at most every 10 minutes
+// so a persistently-failing release can't spin the download. A no-op in dry-run
+// or when there's nothing to do.
+func (g *gateway) maybeSelfUpdate(ctx context.Context, upd *fttak.UpdateInfo) {
+	if g.dryRun || upd == nil || upd.Version == "" || upd.Version == g.version {
+		return
+	}
+
+	// Only self-update when the config channel is HTTPS: the update URL + SHA256
+	// both arrive from the server, so an unauthenticated channel could forge a
+	// (pinned-GitHub but attacker-chosen-version) swap. The redirect self-heal
+	// normally upgrades an http base to https well before the first poll.
+	if !g.client.Secure() {
+		g.connMu.Lock()
+		g.updateStatus = "update blocked: set 'server' to an https:// URL"
+		g.connMu.Unlock()
+		log.Printf("update: refusing to self-update over a non-HTTPS server; set 'server' in config.yaml to https://")
+		return
+	}
+
+	g.connMu.Lock()
+	if upd.Version == g.lastUpdateVersion && time.Since(g.lastUpdateAt) < 10*time.Minute {
+		g.connMu.Unlock()
+		return
+	}
+	g.lastUpdateVersion = upd.Version
+	g.lastUpdateAt = time.Now()
+	g.updateStatus = "updating to " + upd.Version
+	g.connMu.Unlock()
+
+	log.Printf("update: %s -> %s, downloading %s", g.version, upd.Version, upd.URL)
+	if err := selfupdate.Apply(ctx, upd.URL, upd.SHA256); err != nil {
+		g.connMu.Lock()
+		g.updateStatus = "update to " + upd.Version + " failed: " + err.Error()
+		g.connMu.Unlock()
+		log.Printf("update: failed: %v", err)
+		_ = g.client.Heartbeat(ctx, g.version, g.heartbeatDetail()) // surface the failure promptly
+		return
+	}
+
+	log.Printf("update: installed %s, restarting", upd.Version)
+	g.connMu.Lock()
+	g.updateStatus = "restarting into " + upd.Version
+	g.connMu.Unlock()
+	_ = g.client.Heartbeat(ctx, g.version, g.heartbeatDetail())
+	os.Exit(0) // systemd (Restart=always) relaunches the replaced binary
 }
 
 func (g *gateway) setConnState(connected bool, lastErr string) {

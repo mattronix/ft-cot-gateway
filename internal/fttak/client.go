@@ -6,8 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
+	neturl "net/url"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mattronix/ft-cot-gateway/internal/config"
@@ -15,44 +19,135 @@ import (
 
 // Client talks to the FrostTak server's gateway + CoT ingest APIs.
 type Client struct {
-	server string // base URL, no trailing slash
-	apiKey string
-	http   *http.Client
+	mu      sync.RWMutex
+	server  string // base URL, no trailing slash (guarded by mu; may be upgraded on redirect)
+	apiKey  string
+	version string // reported to the server so it can decide if we need an update
+	arch    string // release asset suffix (amd64|arm64|armv7; "" = self-update disabled)
+	http    *http.Client
 }
 
-// New constructs a client for the given server base URL and API key.
-func New(server, apiKey string) *Client {
+// New constructs a client for the given server base URL, API key, and the
+// daemon's own version (so the server can tell it to self-update).
+func New(server, apiKey, version string) *Client {
 	return &Client{
-		server: strings.TrimRight(server, "/"),
-		apiKey: apiKey,
-		http:   &http.Client{Timeout: 20 * time.Second},
+		server:  strings.TrimRight(server, "/"),
+		apiKey:  apiKey,
+		version: version,
+		arch:    goArch(),
+		http: &http.Client{
+			Timeout: 20 * time.Second,
+			// We handle redirects ourselves (see do). Go's default client
+			// would follow a 301 http→https but DOWNGRADE POST→GET and drop
+			// the body, so a POST-only route answers 405. Instead we return the
+			// 3xx, adopt its target as our base, and retry the same request.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 }
 
-func (c *Client) url(path string) string {
-	return c.server + path
+// base returns the current server base URL under the read lock.
+func (c *Client) base() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.server
+}
+
+// setBase upgrades the server base URL (e.g. after an http→https redirect).
+func (c *Client) setBase(b string) {
+	c.mu.Lock()
+	c.server = strings.TrimRight(b, "/")
+	c.mu.Unlock()
+}
+
+// Secure reports whether the current server base URL is HTTPS. Self-update is
+// gated on this: the update instruction (URL + SHA256) must arrive over an
+// authenticated channel, not plain http that a passive attacker could forge.
+// The redirect self-heal upgrades an http base to https before this is checked.
+func (c *Client) Secure() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return strings.HasPrefix(strings.ToLower(c.server), "https://")
 }
 
 func (c *Client) do(ctx context.Context, method, path, contentType string, body []byte) (int, []byte, error) {
-	var rdr io.Reader
-	if body != nil {
-		rdr = bytes.NewReader(body)
+	for attempt := 0; attempt < 2; attempt++ {
+		base := c.base()
+		var rdr io.Reader
+		if body != nil {
+			rdr = bytes.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, base+path, rdr)
+		if err != nil {
+			return 0, nil, err
+		}
+		req.Header.Set("X-API-Key", c.apiKey)
+		// Tell the server our live version + arch so it can hand back a
+		// self-update instruction (see GetConfig). Sent on every request, so
+		// even the first config poll (before register) reports the right build.
+		if c.arch != "" {
+			req.Header.Set("X-Gateway-Arch", c.arch)
+		}
+		if c.version != "" {
+			req.Header.Set("X-Gateway-Version", c.version)
+		}
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		resp, err := c.http.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+
+		// A front proxy (nginx) may redirect us, classically http→https. Adopt
+		// the new scheme/host as our base and retry the SAME request once so a
+		// POST stays a POST with its body intact.
+		if isRedirect(resp.StatusCode) {
+			loc := resp.Header.Get("Location")
+			resp.Body.Close()
+			if nb := redirectBase(base, loc); attempt == 0 && nb != "" && nb != base {
+				log.Printf("fttak: server %s redirected to %s; switching base URL", base, nb)
+				c.setBase(nb)
+				continue
+			}
+			return resp.StatusCode, nil, fmt.Errorf("unexpected redirect to %q (set 'server' in config.yaml to that URL)", loc)
+		}
+
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		return resp.StatusCode, respBody, nil
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.url(path), rdr)
+	return 0, nil, fmt.Errorf("too many redirects")
+}
+
+// isRedirect reports whether code is a 3xx the server might answer with.
+func isRedirect(code int) bool {
+	switch code {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	default:
+		return false
+	}
+}
+
+// redirectBase resolves a Location header against the current base and returns
+// the new "scheme://host" base (no path), or "" when it can't or is same-origin.
+func redirectBase(base, loc string) string {
+	if loc == "" {
+		return ""
+	}
+	b, err := neturl.Parse(base)
 	if err != nil {
-		return 0, nil, err
+		return ""
 	}
-	req.Header.Set("X-API-Key", c.apiKey)
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
+	u, err := b.Parse(loc) // handles absolute or relative Location
+	if err != nil || u.Host == "" {
+		return ""
 	}
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	return resp.StatusCode, respBody, nil
+	return strings.TrimRight(u.Scheme+"://"+u.Host, "/")
 }
 
 // RegisterRequest is the body for POST /api/gateways/register.
@@ -75,30 +170,61 @@ func (c *Client) Register(ctx context.Context, version, host string) error {
 	return nil
 }
 
-// GetConfig fetches this gateway's remote config. A 404 or empty body yields
-// defaults with (found=false).
-func (c *Client) GetConfig(ctx context.Context) (cfg config.Remote, found bool, err error) {
+// UpdateInfo is the optional self-update instruction the server returns with
+// the config. The server resolves the target release (per-gateway pin or the
+// global "track latest") for our arch and supplies the exact binary URL plus
+// the SHA256 we MUST verify before installing. Nil/empty Version = no update.
+type UpdateInfo struct {
+	Version string `json:"version"`
+	URL     string `json:"url"`
+	SHA256  string `json:"sha256"`
+}
+
+// configEnvelope is the GET /api/gateways/config response shape:
+// {"config": {...}, "update": {...}|null}. A bare config object (no envelope)
+// is tolerated for version skew with older servers.
+type configEnvelope struct {
+	Config json.RawMessage `json:"config"`
+	Update *UpdateInfo     `json:"update"`
+}
+
+// GetConfig fetches this gateway's remote config plus any self-update
+// instruction. A 404 or empty body yields defaults with (found=false, update=nil).
+func (c *Client) GetConfig(ctx context.Context) (cfg config.Remote, update *UpdateInfo, found bool, err error) {
 	code, resp, err := c.do(ctx, http.MethodGet, "/api/gateways/config", "", nil)
 	if err != nil {
-		return config.Defaults(), false, err
+		return config.Defaults(), nil, false, err
 	}
 	if code == http.StatusNotFound {
-		r := config.Defaults()
-		return r, false, nil
+		return config.Defaults(), nil, false, nil
 	}
 	if code < 200 || code >= 300 {
-		return config.Defaults(), false, fmt.Errorf("config: HTTP %d: %s", code, truncate(resp))
+		return config.Defaults(), nil, false, fmt.Errorf("config: HTTP %d: %s", code, truncate(resp))
 	}
 	trimmed := strings.TrimSpace(string(resp))
 	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
-		return config.Defaults(), false, nil
+		return config.Defaults(), nil, false, nil
+	}
+
+	var env configEnvelope
+	if err := json.Unmarshal(resp, &env); err != nil {
+		return config.Defaults(), nil, false, fmt.Errorf("config: parse: %w", err)
+	}
+	// Tolerate a bare config object from an older server (no "config" key).
+	cfgBytes := env.Config
+	if len(cfgBytes) == 0 {
+		cfgBytes = resp
+	}
+	ct := strings.TrimSpace(string(cfgBytes))
+	if ct == "" || ct == "{}" || ct == "null" {
+		return config.Defaults(), env.Update, false, nil
 	}
 	var r config.Remote
-	if err := json.Unmarshal(resp, &r); err != nil {
-		return config.Defaults(), false, fmt.Errorf("config: parse: %w", err)
+	if err := json.Unmarshal(cfgBytes, &r); err != nil {
+		return config.Defaults(), env.Update, false, fmt.Errorf("config: parse: %w", err)
 	}
 	r.ApplyDefaults()
-	return r, true, nil
+	return r, env.Update, true, nil
 }
 
 // HeartbeatDetail is the nested detail object in a heartbeat.
@@ -107,6 +233,7 @@ type HeartbeatDetail struct {
 	Nodes      int    `json:"nodes"`
 	Connected  bool   `json:"connected"`
 	LastError  string `json:"lastError,omitempty"`
+	Update     string `json:"update,omitempty"` // self-update progress/last-error, for the admin UI
 }
 
 type heartbeatRequest struct {
@@ -139,6 +266,22 @@ func (c *Client) PostCoT(ctx context.Context, xml string) error {
 		return fmt.Errorf("cot: HTTP %d: %s", code, truncate(resp))
 	}
 	return nil
+}
+
+// goArch maps the Go runtime arch to the release asset suffix published by CI
+// (ft-cot-gateway-linux-<suffix>). Empty means there's no matching asset, so
+// self-update is disabled for this build.
+func goArch() string {
+	switch runtime.GOARCH {
+	case "amd64":
+		return "amd64"
+	case "arm64":
+		return "arm64"
+	case "arm":
+		return "armv7"
+	default:
+		return ""
+	}
 }
 
 func truncate(b []byte) string {

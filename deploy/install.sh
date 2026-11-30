@@ -26,7 +26,9 @@ set -euo pipefail
 
 REPO="${REPO:-mattronix/ft-cot-gateway}"
 VERSION="${FTTAK_VERSION:-latest}"
-BIN_DIR="/usr/local/bin"
+# Service-user-owned so the daemon can self-update (download + atomic rename)
+# under ProtectSystem=strict, which keeps /usr read-only.
+BIN_DIR="/opt/ft-cot-gateway"
 CONF_DIR="/etc/ft-cot-gateway"
 SERVICE="ft-cot-gateway"
 SVC_USER="ft-cot-gateway"
@@ -65,14 +67,18 @@ elif command -v wget >/dev/null 2>&1; then
 else
   die "need curl or wget"
 fi
-install -m 0755 "$TMP" "${BIN_DIR}/${SERVICE}"
-echo "==> installed ${BIN_DIR}/${SERVICE}"
-
-# --- dedicated service user ---
+# --- dedicated service user (created before install so it can own the bin dir) ---
 if ! id -u "$SVC_USER" >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /usr/sbin/nologin "$SVC_USER"
   echo "==> created service user ${SVC_USER}"
 fi
+
+# Install the binary into a service-user-owned directory so self-update can
+# atomically replace it; the unit grants write via ReadWritePaths=${BIN_DIR}.
+mkdir -p "$BIN_DIR"
+install -m 0755 "$TMP" "${BIN_DIR}/${SERVICE}"
+chown -R "$SVC_USER":"$SVC_USER" "$BIN_DIR"
+echo "==> installed ${BIN_DIR}/${SERVICE}"
 # Allow serial device access.
 if getent group dialout >/dev/null 2>&1; then
   usermod -aG dialout "$SVC_USER" || true
@@ -103,7 +109,7 @@ Type=simple
 User=ft-cot-gateway
 Group=ft-cot-gateway
 SupplementaryGroups=dialout
-ExecStart=/usr/local/bin/ft-cot-gateway --config /etc/ft-cot-gateway/config.yaml
+ExecStart=/opt/ft-cot-gateway/ft-cot-gateway --config /etc/ft-cot-gateway/config.yaml
 Restart=always
 RestartSec=5
 StartLimitIntervalSec=0
@@ -111,7 +117,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/etc/ft-cot-gateway
+ReadWritePaths=/etc/ft-cot-gateway /opt/ft-cot-gateway
 DeviceAllow=char-ttyUSB rw
 DeviceAllow=char-ttyACM rw
 

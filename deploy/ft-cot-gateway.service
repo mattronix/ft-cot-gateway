@@ -12,7 +12,9 @@ Group=ft-cot-gateway
 # dialout grants access to /dev/ttyUSB*, /dev/ttyACM* serial devices.
 SupplementaryGroups=dialout
 
-ExecStart=/usr/local/bin/ft-cot-gateway --config /etc/ft-cot-gateway/config.yaml
+# Installed under /opt (service-user-owned) so the daemon can replace its own
+# binary on self-update while ProtectSystem=strict keeps /usr read-only.
+ExecStart=/opt/ft-cot-gateway/ft-cot-gateway --config /etc/ft-cot-gateway/config.yaml
 
 Restart=always
 RestartSec=5
@@ -24,7 +26,8 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/etc/ft-cot-gateway
+# /etc for config; /opt/ft-cot-gateway so self-update can atomically swap the binary.
+ReadWritePaths=/etc/ft-cot-gateway /opt/ft-cot-gateway
 # Serial devices must remain visible.
 DeviceAllow=char-ttyUSB rw
 DeviceAllow=char-ttyACM rw
