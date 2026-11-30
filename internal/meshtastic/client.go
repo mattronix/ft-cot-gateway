@@ -2,9 +2,11 @@ package meshtastic
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"log"
 	"math/rand"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -68,6 +70,7 @@ type Client struct {
 	mu        sync.RWMutex
 	nodes     map[uint32]*Node
 	myNodeNum uint32
+	channels  map[int32]Channel
 
 	writeMu sync.Mutex
 }
@@ -110,6 +113,7 @@ func NewClient(cfg ConnConfig) (*Client, error) {
 		transport: t,
 		reader:    newFrameReader(t, nil),
 		nodes:     make(map[uint32]*Node),
+		channels:  make(map[int32]Channel),
 	}
 	c.reader.logFn = func(line string) {
 		log.Printf("meshtastic[fw]: %s", strings.TrimSpace(line))
@@ -176,6 +180,8 @@ func (c *Client) Handshake(ctx context.Context) error {
 			log.Printf("meshtastic: my node num = %s", NodeID(fr.MyInfo.MyNodeNum))
 		case fr.NodeInfo != nil:
 			c.seedNode(fr.NodeInfo)
+		case fr.Channel != nil:
+			c.storeChannel(fr.Channel)
 		case fr.ConfigCompleteID != nil:
 			if *fr.ConfigCompleteID == nonce {
 				log.Printf("meshtastic: handshake complete, %d nodes known", c.NodeCount())
@@ -280,6 +286,64 @@ func (c *Client) handlePacket(mp *MeshPacket, h Handler) {
 		if tel.HasBattery {
 			c.updateBattery(mp.From, tel.BatteryLevel)
 		}
+	}
+}
+
+// ----- channel DB -----
+
+func (c *Client) storeChannel(ch *Channel) {
+	c.mu.Lock()
+	c.channels[ch.Index] = *ch
+	c.mu.Unlock()
+	name := ""
+	if ch.Settings != nil {
+		name = ch.Settings.Name
+	}
+	log.Printf("meshtastic: channel %d role=%s name=%q", ch.Index, roleName(ch.Role), name)
+}
+
+// ChannelInfo is a snapshot of one of the locally-connected node's configured
+// channels (including its PSK), as read from the node during the handshake
+// config dump. It reflects what the node itself can decode — not what any
+// other mesh member is actually transmitting on.
+type ChannelInfo struct {
+	Index           int32
+	Name            string
+	Role            string // "primary" | "secondary" | "disabled"
+	PSKBase64       string
+	UplinkEnabled   bool
+	DownlinkEnabled bool
+}
+
+// Channels returns the node's configured channels, sorted by index.
+func (c *Client) Channels() []ChannelInfo {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]ChannelInfo, 0, len(c.channels))
+	for _, ch := range c.channels {
+		info := ChannelInfo{Index: ch.Index, Role: roleName(ch.Role)}
+		if ch.Settings != nil {
+			info.Name = ch.Settings.Name
+			info.UplinkEnabled = ch.Settings.UplinkEnabled
+			info.DownlinkEnabled = ch.Settings.DownlinkEnabled
+			if len(ch.Settings.PSK) > 0 {
+				info.PSKBase64 = base64.StdEncoding.EncodeToString(ch.Settings.PSK)
+			}
+		}
+		out = append(out, info)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Index < out[j].Index })
+	return out
+}
+
+func roleName(role int32) string {
+	switch role {
+	case ChannelRolePrimary:
+		return "primary"
+	case ChannelRoleSecondary:
+		return "secondary"
+	default:
+		return "disabled"
 	}
 }
 

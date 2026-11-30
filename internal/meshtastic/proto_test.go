@@ -63,6 +63,59 @@ func TestDecodePositionPacket(t *testing.T) {
 	}
 }
 
+func TestDecodeChannel(t *testing.T) {
+	psk := []byte{0x01, 0x02, 0x03, 0x04}
+
+	// ChannelSettings{ psk=psk, name="LongFast", uplink_enabled=true }
+	var settings []byte
+	settings = protowire.AppendTag(settings, 2, protowire.BytesType)
+	settings = protowire.AppendBytes(settings, psk)
+	settings = protowire.AppendTag(settings, 3, protowire.BytesType)
+	settings = protowire.AppendBytes(settings, []byte("LongFast"))
+	settings = protowire.AppendTag(settings, 5, protowire.VarintType)
+	settings = protowire.AppendVarint(settings, 1)
+
+	// Channel{ index=0, settings=settings, role=PRIMARY }
+	var ch []byte
+	ch = protowire.AppendTag(ch, 1, protowire.VarintType)
+	ch = protowire.AppendVarint(ch, 0)
+	ch = protowire.AppendTag(ch, 2, protowire.BytesType)
+	ch = protowire.AppendBytes(ch, settings)
+	ch = protowire.AppendTag(ch, 3, protowire.VarintType)
+	ch = protowire.AppendVarint(ch, ChannelRolePrimary)
+
+	// FromRadio{ channel=ch }
+	var fr []byte
+	fr = protowire.AppendTag(fr, 10, protowire.BytesType)
+	fr = protowire.AppendBytes(fr, ch)
+
+	got, err := UnmarshalFromRadio(fr)
+	if err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.Channel == nil || got.Channel.Settings == nil {
+		t.Fatal("missing channel/settings")
+	}
+	if got.Channel.Index != 0 {
+		t.Errorf("index = %d, want 0", got.Channel.Index)
+	}
+	if got.Channel.Role != ChannelRolePrimary {
+		t.Errorf("role = %d, want %d", got.Channel.Role, ChannelRolePrimary)
+	}
+	if got.Channel.Settings.Name != "LongFast" {
+		t.Errorf("name = %q, want LongFast", got.Channel.Settings.Name)
+	}
+	if string(got.Channel.Settings.PSK) != string(psk) {
+		t.Errorf("psk = %x, want %x", got.Channel.Settings.PSK, psk)
+	}
+	if !got.Channel.Settings.UplinkEnabled {
+		t.Error("uplinkEnabled = false, want true")
+	}
+	if got.Channel.Settings.DownlinkEnabled {
+		t.Error("downlinkEnabled = true, want false")
+	}
+}
+
 func TestFramingRoundTrip(t *testing.T) {
 	payload := []byte{0x08, 0x96, 0x01} // arbitrary protobuf bytes
 	var buf bytes.Buffer

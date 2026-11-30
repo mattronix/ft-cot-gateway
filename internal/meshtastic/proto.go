@@ -59,6 +59,7 @@ type FromRadio struct {
 	MyInfo           *MyNodeInfo // field 3
 	NodeInfo         *NodeInfo   // field 4
 	ConfigCompleteID *uint32     // field 7
+	Channel          *Channel    // field 10
 }
 
 func UnmarshalFromRadio(data []byte) (*FromRadio, error) {
@@ -101,6 +102,14 @@ func UnmarshalFromRadio(data []byte) (*FromRadio, error) {
 			if f.typ == protowire.VarintType {
 				v := uint32(f.varint)
 				fr.ConfigCompleteID = &v
+			}
+		case 10:
+			if f.typ == protowire.BytesType {
+				ch, err := unmarshalChannel(f.bytes)
+				if err != nil {
+					return nil, err
+				}
+				fr.Channel = ch
 			}
 		}
 	}
@@ -193,6 +202,90 @@ func unmarshalUser(data []byte) (*User, error) {
 		}
 	}
 	return u, nil
+}
+
+// Channel.Role values.
+const (
+	ChannelRoleDisabled  = 0
+	ChannelRolePrimary   = 1
+	ChannelRoleSecondary = 2
+)
+
+// Channel: index = 1 (int32), settings = 2 (ChannelSettings), role = 3 (enum).
+// Sent once per configured channel during the config-dump handshake (field 10
+// of FromRadio) — this is how the gateway learns which channels (and PSKs)
+// the locally-connected node can actually decode.
+type Channel struct {
+	Index    int32
+	Settings *ChannelSettings
+	Role     int32
+}
+
+func unmarshalChannel(data []byte) (*Channel, error) {
+	ch := &Channel{}
+	fields, err := wireFields(data)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range fields {
+		switch f.num {
+		case 1:
+			if f.typ == protowire.VarintType {
+				ch.Index = int32(f.varint)
+			}
+		case 2:
+			if f.typ == protowire.BytesType {
+				s, err := unmarshalChannelSettings(f.bytes)
+				if err != nil {
+					return nil, err
+				}
+				ch.Settings = s
+			}
+		case 3:
+			if f.typ == protowire.VarintType {
+				ch.Role = int32(f.varint)
+			}
+		}
+	}
+	return ch, nil
+}
+
+// ChannelSettings: psk = 2 (bytes), name = 3 (string), uplink_enabled = 5
+// (bool), downlink_enabled = 6 (bool).
+type ChannelSettings struct {
+	PSK             []byte
+	Name            string
+	UplinkEnabled   bool
+	DownlinkEnabled bool
+}
+
+func unmarshalChannelSettings(data []byte) (*ChannelSettings, error) {
+	s := &ChannelSettings{}
+	fields, err := wireFields(data)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range fields {
+		switch f.num {
+		case 2:
+			if f.typ == protowire.BytesType {
+				s.PSK = f.bytes
+			}
+		case 3:
+			if f.typ == protowire.BytesType {
+				s.Name = string(f.bytes)
+			}
+		case 5:
+			if f.typ == protowire.VarintType {
+				s.UplinkEnabled = f.varint != 0
+			}
+		case 6:
+			if f.typ == protowire.VarintType {
+				s.DownlinkEnabled = f.varint != 0
+			}
+		}
+	}
+	return s, nil
 }
 
 // Position: latitude_i = 1 (sfixed32), longitude_i = 2 (sfixed32),

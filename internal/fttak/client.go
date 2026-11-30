@@ -227,13 +227,26 @@ func (c *Client) GetConfig(ctx context.Context) (cfg config.Remote, update *Upda
 	return r, env.Update, true, nil
 }
 
+// ChannelInfo mirrors meshtastic.ChannelInfo for the heartbeat payload: one of
+// the locally-connected node's configured channels, as read from the node
+// itself (not pushed to it) during the handshake config dump.
+type ChannelInfo struct {
+	Index           int32  `json:"index"`
+	Name            string `json:"name"`
+	Role            string `json:"role"`
+	PSK             string `json:"psk,omitempty"` // base64
+	UplinkEnabled   bool   `json:"uplinkEnabled"`
+	DownlinkEnabled bool   `json:"downlinkEnabled"`
+}
+
 // HeartbeatDetail is the nested detail object in a heartbeat.
 type HeartbeatDetail struct {
-	Connection string `json:"connection"`
-	Nodes      int    `json:"nodes"`
-	Connected  bool   `json:"connected"`
-	LastError  string `json:"lastError,omitempty"`
-	Update     string `json:"update,omitempty"` // self-update progress/last-error, for the admin UI
+	Connection string        `json:"connection"`
+	Nodes      int           `json:"nodes"`
+	Connected  bool          `json:"connected"`
+	LastError  string        `json:"lastError,omitempty"`
+	Update     string        `json:"update,omitempty"` // self-update progress/last-error, for the admin UI
+	Channels   []ChannelInfo `json:"channels,omitempty"`
 }
 
 type heartbeatRequest struct {

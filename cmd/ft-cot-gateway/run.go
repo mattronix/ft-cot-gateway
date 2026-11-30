@@ -179,8 +179,19 @@ func (g *gateway) heartbeatDetail() fttak.HeartbeatDetail {
 	g.connMu.Lock()
 	defer g.connMu.Unlock()
 	nodes := 0
+	var channels []fttak.ChannelInfo
 	if g.mesh != nil {
 		nodes = g.mesh.NodeCount()
+		for _, ch := range g.mesh.Channels() {
+			channels = append(channels, fttak.ChannelInfo{
+				Index:           ch.Index,
+				Name:            ch.Name,
+				Role:            ch.Role,
+				PSK:             ch.PSKBase64,
+				UplinkEnabled:   ch.UplinkEnabled,
+				DownlinkEnabled: ch.DownlinkEnabled,
+			})
+		}
 	}
 	return fttak.HeartbeatDetail{
 		Connection: g.getRemote().Connection,
@@ -188,6 +199,7 @@ func (g *gateway) heartbeatDetail() fttak.HeartbeatDetail {
 		Connected:  g.connected,
 		LastError:  g.lastError,
 		Update:     g.updateStatus,
+		Channels:   channels,
 	}
 }
 
