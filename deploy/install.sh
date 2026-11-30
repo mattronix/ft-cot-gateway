@@ -56,8 +56,18 @@ else
   URL="https://github.com/${REPO}/releases/download/${VERSION}/${ASSET}"
 fi
 
+# --- dedicated service user (created before install so it can own the bin dir) ---
+if ! id -u "$SVC_USER" >/dev/null 2>&1; then
+  useradd --system --no-create-home --shell /usr/sbin/nologin "$SVC_USER"
+  echo "==> created service user ${SVC_USER}"
+fi
+
 # --- download binary ---
-TMP="$(mktemp)"
+# Stage in BIN_DIR then atomically rename over the target: a plain in-place
+# write (install/copy over the live path) fails with ETXTBSY when the service
+# is already running that binary (reinstall/upgrade over a live gateway).
+mkdir -p "$BIN_DIR"
+TMP="$(mktemp "${BIN_DIR}/.ft-cot-gateway.XXXXXX")"
 trap 'rm -f "$TMP"' EXIT
 echo "==> downloading ${URL}"
 if command -v curl >/dev/null 2>&1; then
@@ -67,16 +77,8 @@ elif command -v wget >/dev/null 2>&1; then
 else
   die "need curl or wget"
 fi
-# --- dedicated service user (created before install so it can own the bin dir) ---
-if ! id -u "$SVC_USER" >/dev/null 2>&1; then
-  useradd --system --no-create-home --shell /usr/sbin/nologin "$SVC_USER"
-  echo "==> created service user ${SVC_USER}"
-fi
-
-# Install the binary into a service-user-owned directory so self-update can
-# atomically replace it; the unit grants write via ReadWritePaths=${BIN_DIR}.
-mkdir -p "$BIN_DIR"
-install -m 0755 "$TMP" "${BIN_DIR}/${SERVICE}"
+chmod 0755 "$TMP"
+mv -f "$TMP" "${BIN_DIR}/${SERVICE}"
 chown -R "$SVC_USER":"$SVC_USER" "$BIN_DIR"
 echo "==> installed ${BIN_DIR}/${SERVICE}"
 # Allow serial device access.
