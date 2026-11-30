@@ -72,18 +72,18 @@ func TestGetConfigEnvelopeAndRedirect(t *testing.T) {
 	defer front.Close()
 
 	c := New(front.URL, "ftk_test", "v0.1.0")
-	cfg, upd, _, found, err := c.GetConfig(context.Background())
+	poll, err := c.GetConfig(context.Background())
 	if err != nil {
 		t.Fatalf("GetConfig across redirect: %v", err)
 	}
-	if !found {
+	if !poll.Found {
 		t.Fatal("found = false, want true")
 	}
-	if cfg.Connection != "tcp" || cfg.TCPHost != "1.2.3.4" {
-		t.Errorf("cfg = %+v, want connection=tcp host=1.2.3.4", cfg)
+	if poll.Config.Connection != "tcp" || poll.Config.TCPHost != "1.2.3.4" {
+		t.Errorf("cfg = %+v, want connection=tcp host=1.2.3.4", poll.Config)
 	}
-	if upd == nil || upd.Version != "v0.2.0" {
-		t.Fatalf("update = %+v, want version v0.2.0", upd)
+	if poll.Update == nil || poll.Update.Version != "v0.2.0" {
+		t.Fatalf("update = %+v, want version v0.2.0", poll.Update)
 	}
 	if gotVersion != "v0.1.0" {
 		t.Errorf("X-Gateway-Version = %q, want v0.1.0", gotVersion)
@@ -101,14 +101,14 @@ func TestGetConfigAcceptsBareConfig(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := New(srv.URL, "ftk_test", "v0.1.0")
-	cfg, upd, _, found, err := c.GetConfig(context.Background())
-	if err != nil || !found {
-		t.Fatalf("GetConfig bare: found=%v err=%v", found, err)
+	poll, err := c.GetConfig(context.Background())
+	if err != nil || !poll.Found {
+		t.Fatalf("GetConfig bare: found=%v err=%v", poll.Found, err)
 	}
-	if cfg.Connection != "usb" || cfg.CallsignPrefix != "X-" {
-		t.Errorf("cfg = %+v, want connection=usb prefix=X-", cfg)
+	if poll.Config.Connection != "usb" || poll.Config.CallsignPrefix != "X-" {
+		t.Errorf("cfg = %+v, want connection=usb prefix=X-", poll.Config)
 	}
-	if upd != nil {
-		t.Errorf("update = %+v, want nil for a bare config", upd)
+	if poll.Update != nil {
+		t.Errorf("update = %+v, want nil for a bare config", poll.Update)
 	}
 }

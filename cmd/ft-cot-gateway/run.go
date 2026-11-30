@@ -80,14 +80,15 @@ func (g *gateway) setRemote(r config.Remote) {
 
 // Run starts the gateway and blocks until ctx is cancelled.
 func (g *gateway) Run(ctx context.Context) error {
-	// Fetch initial remote config (best-effort). A refresh flag is moot here —
-	// the mesh connection hasn't started yet, so the handshake runs fresh anyway.
-	if r, upd, _, found, err := g.client.GetConfig(ctx); err != nil {
+	// Fetch initial remote config (best-effort). Refresh/restart flags are moot
+	// here — we just started, so a fresh handshake happens anyway and a
+	// restart would just loop.
+	if poll, err := g.client.GetConfig(ctx); err != nil {
 		log.Printf("config: initial fetch failed, using defaults: %v", err)
 	} else {
-		g.setRemote(r)
-		log.Printf("config: loaded (found=%v) connection=%s device=%s", found, r.Connection, deviceDesc(r))
-		g.maybeSelfUpdate(ctx, upd) // may replace the binary and exit
+		g.setRemote(poll.Config)
+		log.Printf("config: loaded (found=%v) connection=%s device=%s", poll.Found, poll.Config.Connection, deviceDesc(poll.Config))
+		g.maybeSelfUpdate(ctx, poll.Update) // may replace the binary and exit
 	}
 
 	if !g.dryRun {
@@ -161,10 +162,12 @@ func (g *gateway) chatPollLoop(ctx context.Context) {
 			if m.SentAt.After(cursor) {
 				cursor = m.SentAt
 			}
+			text := fmt.Sprintf("%s: %s", m.SenderCallsign, m.Text)
 			if !connected || mesh == nil {
+				log.Printf("chat: FrostTak->mesh: %s — dropped (radio not connected)", text)
 				continue
 			}
-			text := fmt.Sprintf("%s: %s", m.SenderCallsign, m.Text)
+			log.Printf("chat: FrostTak->mesh: %s (channel=%d)", text, r.MeshTxChannel)
 			if err := mesh.SendText(r.MeshTxChannel, text); err != nil {
 				log.Printf("chat: send to mesh failed: %v", err)
 			}
@@ -172,6 +175,22 @@ func (g *gateway) chatPollLoop(ctx context.Context) {
 		g.connMu.Lock()
 		g.chatCursor = cursor
 		g.connMu.Unlock()
+	}
+}
+
+// rebootSentinelPath is watched by a privileged sibling systemd path unit
+// (see deploy/install.sh) that fires a oneshot `reboot` service. We run
+// unprivileged under NoNewPrivileges=true, so sudo/setuid can't grant us root
+// directly — dropping a file under our RuntimeDirectory and letting a
+// root-owned unit act on it is the sandbox-compatible way to ask for a
+// reboot. A no-op (logged, non-fatal) on installs from before that sibling
+// unit shipped.
+const rebootSentinelPath = "/run/ft-cot-gateway/reboot-requested"
+
+func (g *gateway) requestHostReboot() {
+	if err := os.WriteFile(rebootSentinelPath, []byte("1"), 0o644); err != nil {
+		log.Printf("reboot: could not write sentinel %s: %v (daemon may predate the reboot-watcher unit — reinstall to pick it up)",
+			rebootSentinelPath, err)
 	}
 }
 
@@ -202,20 +221,27 @@ func (g *gateway) configPollLoop(ctx context.Context) {
 		if !sleepCtx(ctx, interval) {
 			return
 		}
-		r, upd, refresh, found, err := g.client.GetConfig(ctx)
+		poll, err := g.client.GetConfig(ctx)
 		if err != nil {
 			log.Printf("config: poll failed: %v", err)
 			continue
 		}
-		g.maybeSelfUpdate(ctx, upd) // may replace the binary and exit
-		if refresh {
+		g.maybeSelfUpdate(ctx, poll.Update) // may replace the binary and exit
+		if poll.RestartHost {
+			log.Printf("config: admin requested a host reboot")
+			g.requestHostReboot()
+		} else if poll.RestartService {
+			log.Printf("config: admin requested a daemon restart; exiting for systemd to relaunch us")
+			os.Exit(0)
+		} else if poll.Refresh {
 			log.Printf("config: admin requested a fresh channel/radio-config dump; reconnecting")
 			g.triggerReconnect()
 		}
-		if !found {
+		if !poll.Found {
 			continue
 		}
 		old := g.getRemote()
+		r := poll.Config
 		g.setRemote(r)
 		if config.ConnectionChanged(old, r) {
 			log.Printf("config: connection settings changed (%s/%s -> %s/%s), reconnecting radio",
@@ -465,13 +491,17 @@ func (h *handler) OnPosition(ev meshtastic.PositionEvent) {
 
 func (h *handler) OnText(ev meshtastic.TextEvent) {
 	r := h.gw.getRemote()
+	cs := callsign(r.CallsignPrefix, ev.Node)
 	if !r.ChatEnabled {
+		log.Printf("chat: mesh->FrostTak: %s: %q — dropped (chat relay disabled)", cs, ev.Text)
 		return
 	}
+	log.Printf("chat: mesh->FrostTak: %s: %q (room=%q, SNR %.1f RSSI %d hops %d)",
+		cs, ev.Text, r.CotRoom, ev.SNR, ev.RSSI, ev.Hops)
 	uid := meshUID(ev.Node.ID)
 	g := cot.GeoChat{
 		SenderUID:      uid,
-		SenderCallsign: callsign(r.CallsignPrefix, ev.Node),
+		SenderCallsign: cs,
 		Room:           r.CotRoom,
 		Lat:            ev.Node.LastLat,
 		Lon:            ev.Node.LastLon,

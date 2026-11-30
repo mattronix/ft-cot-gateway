@@ -120,6 +120,7 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 ReadWritePaths=/etc/ft-cot-gateway /opt/ft-cot-gateway
+RuntimeDirectory=ft-cot-gateway
 DeviceAllow=char-ttyUSB rw
 DeviceAllow=char-ttyACM rw
 
@@ -127,10 +128,39 @@ DeviceAllow=char-ttyACM rw
 WantedBy=multi-user.target
 EOF
 
+# --- host-reboot sibling units ---
+# The daemon runs unprivileged under NoNewPrivileges=true, so it can't sudo or
+# exec a setuid binary to reboot directly. Instead it drops a sentinel file
+# under its own RuntimeDirectory (/run/ft-cot-gateway); this root-owned path
+# unit watches for it and fires a oneshot reboot — no sudoers/polkit changes
+# needed, and NoNewPrivileges stays intact.
+cat > "/etc/systemd/system/${SERVICE}-reboot.path" <<EOF
+[Unit]
+Description=Watch for ${SERVICE} host-reboot requests
+
+[Path]
+PathExists=/run/${SERVICE}/reboot-requested
+Unit=${SERVICE}-reboot.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat > "/etc/systemd/system/${SERVICE}-reboot.service" <<EOF
+[Unit]
+Description=Reboot host on ${SERVICE} request
+
+[Service]
+Type=oneshot
+ExecStartPre=-/bin/rm -f /run/${SERVICE}/reboot-requested
+ExecStart=/sbin/reboot
+EOF
+
 systemctl daemon-reload
-systemctl enable "$SERVICE"
+systemctl enable "$SERVICE" "${SERVICE}-reboot.path"
 systemctl restart "$SERVICE"
-echo "==> ${SERVICE} enabled and started"
+systemctl restart "${SERVICE}-reboot.path"
+echo "==> ${SERVICE} enabled and started (host-reboot watcher armed)"
 echo
 echo "Check status: systemctl status ${SERVICE}"
 echo "Follow logs:  journalctl -u ${SERVICE} -f"

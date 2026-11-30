@@ -339,8 +339,10 @@ func unmarshalPosition(data []byte) (*Position, error) {
 	return p, nil
 }
 
-// MeshPacket: from = 1 (fixed32), to = 2 (fixed32), decoded = 4 (Data),
-// rx_snr = 8 (float), hop_limit = 9 (uint32), rx_rssi = 13 (int32).
+// MeshPacket: from = 1 (fixed32), to = 2 (fixed32), channel = 3 (uint32),
+// decoded = 4 (Data), rx_snr = 8 (float), hop_limit = 9 (uint32),
+// rx_rssi = 12 (int32), id = 6 (fixed32 — NOT varint; a wrong wire type here
+// makes the firmware reject the whole ToRadio as malformed).
 type MeshPacket struct {
 	From     uint32
 	To       uint32
@@ -373,8 +375,8 @@ func (m *MeshPacket) Marshal() []byte {
 		b = protowire.AppendBytes(b, m.Decoded.Marshal())
 	}
 	if m.ID != 0 {
-		b = protowire.AppendTag(b, 6, protowire.VarintType)
-		b = protowire.AppendVarint(b, uint64(m.ID))
+		b = protowire.AppendTag(b, 6, protowire.Fixed32Type)
+		b = protowire.AppendFixed32(b, m.ID)
 	}
 	return b
 }
@@ -411,7 +413,7 @@ func unmarshalMeshPacket(data []byte) (*MeshPacket, error) {
 			if f.typ == protowire.VarintType {
 				m.HopLimit = uint32(f.varint)
 			}
-		case 13:
+		case 12:
 			if f.typ == protowire.VarintType {
 				m.RxRssi = int32(f.varint)
 			}

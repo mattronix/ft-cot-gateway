@@ -181,39 +181,52 @@ type UpdateInfo struct {
 }
 
 // configEnvelope is the GET /api/gateways/config response shape:
-// {"config": {...}, "update": {...}|null, "refresh": bool}. A bare config
-// object (no envelope) is tolerated for version skew with older servers.
+// {"config": {...}, "update": {...}|null, "refresh", "restartService",
+// "restartHost": bool}. A bare config object (no envelope) is tolerated for
+// version skew with older servers.
 type configEnvelope struct {
-	Config  json.RawMessage `json:"config"`
-	Update  *UpdateInfo     `json:"update"`
-	Refresh bool            `json:"refresh"`
+	Config         json.RawMessage `json:"config"`
+	Update         *UpdateInfo     `json:"update"`
+	Refresh        bool            `json:"refresh"`
+	RestartService bool            `json:"restartService"`
+	RestartHost    bool            `json:"restartHost"`
 }
 
-// GetConfig fetches this gateway's remote config plus any self-update
-// instruction and a one-shot "refresh" command (admin asked, via the Gateways
-// UI, for a fresh channel/radio-config dump — the caller should reconnect to
-// re-run the handshake). A 404 or empty body yields defaults with
-// (found=false, update=nil, refresh=false).
-func (c *Client) GetConfig(ctx context.Context) (cfg config.Remote, update *UpdateInfo, refresh bool, found bool, err error) {
+// PollResult is GetConfig's result: the resolved config plus any one-shot
+// admin commands (self-update, re-handshake, restart) picked up this poll.
+type PollResult struct {
+	Config         config.Remote
+	Update         *UpdateInfo
+	Refresh        bool // re-run the handshake (fresh channels/PSKs/radio config)
+	RestartService bool // exit; systemd relaunches us
+	RestartHost    bool // reboot the host (privileged sibling unit, see meshtastic docs)
+	Found          bool
+}
+
+// GetConfig fetches this gateway's remote config plus any pending one-shot
+// admin command. A 404 or empty body yields PollResult{Config: Defaults()}
+// with everything else zero.
+func (c *Client) GetConfig(ctx context.Context) (PollResult, error) {
 	code, resp, err := c.do(ctx, http.MethodGet, "/api/gateways/config", "", nil)
 	if err != nil {
-		return config.Defaults(), nil, false, false, err
+		return PollResult{Config: config.Defaults()}, err
 	}
 	if code == http.StatusNotFound {
-		return config.Defaults(), nil, false, false, nil
+		return PollResult{Config: config.Defaults()}, nil
 	}
 	if code < 200 || code >= 300 {
-		return config.Defaults(), nil, false, false, fmt.Errorf("config: HTTP %d: %s", code, truncate(resp))
+		return PollResult{Config: config.Defaults()}, fmt.Errorf("config: HTTP %d: %s", code, truncate(resp))
 	}
 	trimmed := strings.TrimSpace(string(resp))
 	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
-		return config.Defaults(), nil, false, false, nil
+		return PollResult{Config: config.Defaults()}, nil
 	}
 
 	var env configEnvelope
 	if err := json.Unmarshal(resp, &env); err != nil {
-		return config.Defaults(), nil, false, false, fmt.Errorf("config: parse: %w", err)
+		return PollResult{Config: config.Defaults()}, fmt.Errorf("config: parse: %w", err)
 	}
+	cmds := PollResult{Update: env.Update, Refresh: env.Refresh, RestartService: env.RestartService, RestartHost: env.RestartHost}
 	// Tolerate a bare config object from an older server (no "config" key).
 	cfgBytes := env.Config
 	if len(cfgBytes) == 0 {
@@ -221,14 +234,18 @@ func (c *Client) GetConfig(ctx context.Context) (cfg config.Remote, update *Upda
 	}
 	ct := strings.TrimSpace(string(cfgBytes))
 	if ct == "" || ct == "{}" || ct == "null" {
-		return config.Defaults(), env.Update, env.Refresh, false, nil
+		cmds.Config = config.Defaults()
+		return cmds, nil
 	}
 	var r config.Remote
 	if err := json.Unmarshal(cfgBytes, &r); err != nil {
-		return config.Defaults(), env.Update, env.Refresh, false, fmt.Errorf("config: parse: %w", err)
+		cmds.Config = config.Defaults()
+		return cmds, fmt.Errorf("config: parse: %w", err)
 	}
 	r.ApplyDefaults()
-	return r, env.Update, env.Refresh, true, nil
+	cmds.Config = r
+	cmds.Found = true
+	return cmds, nil
 }
 
 // ChannelInfo mirrors meshtastic.ChannelInfo for the heartbeat payload: one of

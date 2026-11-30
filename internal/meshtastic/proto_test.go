@@ -116,6 +116,34 @@ func TestDecodeChannel(t *testing.T) {
 	}
 }
 
+// A non-fixed32 wire type for MeshPacket.id (field 6) makes real firmware
+// reject the whole ToRadio as malformed ("wrong wire type") — regression
+// guard for that bug.
+func TestMeshPacketMarshalIDIsFixed32(t *testing.T) {
+	mp := &MeshPacket{To: 0xffffffff, ID: 0x12345678, Decoded: &Data{Portnum: PortNumTextMessage, Payload: []byte("hi")}}
+	b := mp.Marshal()
+	fields, err := wireFields(b)
+	if err != nil {
+		t.Fatalf("wireFields: %v", err)
+	}
+	var found bool
+	for _, f := range fields {
+		if f.num != 6 {
+			continue
+		}
+		found = true
+		if f.typ != protowire.Fixed32Type {
+			t.Fatalf("id (field 6) wire type = %v, want Fixed32Type", f.typ)
+		}
+		if f.fix32 != 0x12345678 {
+			t.Errorf("id = %#x, want 0x12345678", f.fix32)
+		}
+	}
+	if !found {
+		t.Fatal("field 6 (id) not present in marshaled MeshPacket")
+	}
+}
+
 func TestDecodeUnknown(t *testing.T) {
 	// A fake "lora config" sub-message: region=3 (varint), name="US" (string).
 	var inner []byte
