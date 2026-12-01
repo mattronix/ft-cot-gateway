@@ -409,23 +409,47 @@ type InboundReport struct {
 // ReportInbound forwards one received mesh text frame to the server, which owns
 // all bridging policy (channel routing, scoping, audit). Returns the outcome so
 // the daemon can log locally whether it bridged.
+//
+// The server claims each report by packet id, so a transient failure (server
+// restart, SQLite lock, 5xx) is safe to retry and keeps a brief hiccup from
+// silently dropping mesh chat. Auth/validation failures (4xx except 429) are
+// permanent and returned immediately.
 func (c *Client) ReportInbound(ctx context.Context, r InboundReport) (string, error) {
 	body, err := json.Marshal(r)
 	if err != nil {
 		return "", err
 	}
-	code, resp, err := c.do(ctx, http.MethodPost, "/api/gateways/inbound", "application/json", body)
-	if err != nil {
-		return "", err
+
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(time.Duration(attempt) * 400 * time.Millisecond):
+			}
+		}
+
+		code, resp, err := c.do(ctx, http.MethodPost, "/api/gateways/inbound", "application/json", body)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if code >= 200 && code < 300 {
+			var out struct {
+				Outcome string `json:"outcome"`
+			}
+			_ = json.Unmarshal(resp, &out)
+			return out.Outcome, nil
+		}
+
+		lastErr = fmt.Errorf("inbound: HTTP %d: %s", code, truncate(resp))
+		if code < 500 && code != http.StatusTooManyRequests {
+			return "", lastErr
+		}
 	}
-	if code < 200 || code >= 300 {
-		return "", fmt.Errorf("inbound: HTTP %d: %s", code, truncate(resp))
-	}
-	var out struct {
-		Outcome string `json:"outcome"`
-	}
-	_ = json.Unmarshal(resp, &out)
-	return out.Outcome, nil
+
+	return "", lastErr
 }
 
 // MeshNode is one entry in the server's central Meshtastic node database,
@@ -464,6 +488,38 @@ func (c *Client) MeshNodes(ctx context.Context) ([]MeshNode, error) {
 		return nil, fmt.Errorf("mesh-nodes: parse: %w", err)
 	}
 	return nodes, nil
+}
+
+// MeshKey is one channel PSK held by the server (urlsafe-base64, as stored on
+// the OTS Meshtastic channel row). Name is the channel identity the key was
+// learned under; it is only used to attribute a decrypted frame, never to
+// derive the key.
+type MeshKey struct {
+	Name string `json:"name"`
+	Psk  string `json:"psk"`
+}
+
+// MeshKeys fetches every channel PSK the server holds. The daemon uses these
+// to open frames its own radio could not decrypt (a channel configured on
+// another gateway/network), falling back only after its local channel keys.
+func (c *Client) MeshKeys(ctx context.Context) ([]MeshKey, error) {
+	code, resp, err := c.do(ctx, http.MethodGet, "/api/gateways/mesh-keys", "", nil)
+	if err != nil {
+		return nil, err
+	}
+	if code == http.StatusNotFound {
+		return nil, nil
+	}
+	if code < 200 || code >= 300 {
+		return nil, fmt.Errorf("mesh-keys: HTTP %d: %s", code, truncate(resp))
+	}
+	var out struct {
+		Channels []MeshKey `json:"channels"`
+	}
+	if err := json.Unmarshal(resp, &out); err != nil {
+		return nil, fmt.Errorf("mesh-keys: parse: %w", err)
+	}
+	return out.Channels, nil
 }
 
 // DeliveryResult is one radio-level ACK/NAK for a previously-sent outbound

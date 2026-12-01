@@ -44,6 +44,15 @@ type gateway struct {
 
 	reconnect chan struct{}
 
+	// Channel PSKs downloaded from FrostTak, cached across radio reconnects so
+	// a newly connected client can immediately open frames its own channel
+	// list does not cover. keyRefresh coalesces unknown-key callbacks (one
+	// pending fetch at a time) and lastKeyFetch rate-limits them.
+	keyMu        sync.Mutex
+	serverKeys   []meshtastic.ServerChannel
+	lastKeyFetch time.Time
+	keyRefresh   chan struct{}
+
 	// pendingAck correlates a mesh packet id (returned by SendText) to the
 	// FrostTak queue item id it carried, so a later ROUTING ACK/NAK can be
 	// reported as delivery proof for the right message. Entries self-expire
@@ -97,6 +106,7 @@ func newGateway(local *config.Local, version string, dryRun bool, logBuf *logbuf
 		dryRun:     dryRun,
 		remote:     config.Defaults(),
 		reconnect:  make(chan struct{}, 1),
+		keyRefresh: make(chan struct{}, 1),
 		pendingAck: make(map[uint32]pendingAck),
 	}
 }
@@ -135,6 +145,7 @@ func (g *gateway) Run(ctx context.Context) error {
 		go g.logPushLoop(ctx)
 		go g.chatPollLoop(ctx)
 		go g.redistributeLoop(ctx)
+		go g.meshKeyLoop(ctx)
 	}
 
 	g.meshLoop(ctx)
@@ -216,6 +227,96 @@ func (g *gateway) chatPollLoop(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// meshKeyLoop keeps the daemon's extra channel-key ring in sync with FrostTak.
+// The radio's own channels are always tried first; these server-held PSKs let
+// it open frames for channels another gateway/network configured (which the
+// firmware hands up as MeshPacket.encrypted). The periodic refresh also picks
+// up channels learned from other gateways since startup; an unknown-key
+// callback triggers an earlier refresh, coalesced and rate-limited so a busy
+// undecryptable mesh cannot hammer the server.
+func (g *gateway) meshKeyLoop(ctx context.Context) {
+	g.refreshMeshKeys(ctx)
+	ticker := time.NewTicker(10 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-g.keyRefresh:
+			g.keyMu.Lock()
+			recent := time.Since(g.lastKeyFetch) < 2*time.Minute
+			g.keyMu.Unlock()
+			if recent {
+				continue
+			}
+			g.refreshMeshKeys(ctx)
+		case <-ticker.C:
+			g.refreshMeshKeys(ctx)
+		}
+	}
+}
+
+// refreshMeshKeys downloads the server's channel-key list and installs it on
+// the live radio client (and the cache used by later reconnects). A failed
+// fetch keeps the previous ring: stale keys are better than none.
+func (g *gateway) refreshMeshKeys(ctx context.Context) {
+	keys, err := g.client.MeshKeys(ctx)
+	g.keyMu.Lock()
+	g.lastKeyFetch = time.Now()
+	g.keyMu.Unlock()
+	if err != nil {
+		log.Printf("mesh-keys: refresh failed: %v", err)
+		return
+	}
+
+	chans := make([]meshtastic.ServerChannel, 0, len(keys))
+	for _, k := range keys {
+		psk, err := decodePSK(k.Psk)
+		if err != nil || len(psk) == 0 {
+			continue
+		}
+		chans = append(chans, meshtastic.ServerChannel{Name: k.Name, PSK: psk})
+	}
+
+	g.keyMu.Lock()
+	g.serverKeys = chans
+	g.keyMu.Unlock()
+
+	g.connMu.Lock()
+	mesh := g.mesh
+	g.connMu.Unlock()
+	if mesh != nil {
+		mesh.SetServerChannels(chans)
+	}
+}
+
+// requestKeyRefresh asks meshKeyLoop for an out-of-band key fetch when a frame
+// matches no key. Non-blocking: at most one refresh is pending.
+func (g *gateway) requestKeyRefresh() {
+	select {
+	case g.keyRefresh <- struct{}{}:
+	default:
+	}
+}
+
+// decodePSK accepts the urlsafe-base64 the server stores (padded or raw) and
+// tolerates standard base64 from an older row. The result is the raw PSK as
+// the radio reports it: 1-byte default-index or 16/32-byte AES key.
+func decodePSK(s string) ([]byte, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil, nil
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.URLEncoding, base64.RawURLEncoding, base64.StdEncoding, base64.RawStdEncoding,
+	} {
+		if b, err := enc.DecodeString(s); err == nil {
+			return b, nil
+		}
+	}
+	return nil, fmt.Errorf("invalid base64 PSK")
 }
 
 // rebootSentinelPath is watched by a privileged sibling systemd path unit
@@ -437,6 +538,13 @@ func (g *gateway) meshLoop(ctx context.Context) {
 		}
 
 		mc.SetDebug(r.Debug)
+		mc.SetOnUnknownKey(g.requestKeyRefresh)
+		g.keyMu.Lock()
+		cachedKeys := append([]meshtastic.ServerChannel(nil), g.serverKeys...)
+		g.keyMu.Unlock()
+		if len(cachedKeys) > 0 {
+			mc.SetServerChannels(cachedKeys)
+		}
 		g.connMu.Lock()
 		g.mesh = mc
 		g.connMu.Unlock()
@@ -600,6 +708,7 @@ func (h *handler) OnPosition(ev meshtastic.PositionEvent) {
 		Rssi:        ev.RSSI,
 		Hops:        ev.Hops,
 		PacketId:    strconv.FormatUint(uint64(ev.PacketID), 10),
+		Channel:     ev.ChannelName,
 		AuditOnly:   true,
 		Bridged:     ok,
 		Outcome:     outcome(ok, "bridged", "failed"),
@@ -632,12 +741,17 @@ func (h *handler) OnText(ev meshtastic.TextEvent) {
 		Snr:         ev.SNR,
 		Rssi:        ev.RSSI,
 		Hops:        ev.Hops,
+		Channel:     ev.ChannelName,
 	}
 	if h.gw.dryRun {
 		log.Printf("chat: mesh->FrostTak (dry-run): index=%d %q from %s", ev.Channel, ev.Text, ev.Node.ID)
 		return
 	}
-	outcome, err := h.gw.client.ReportInbound(context.Background(), report)
+	// A bounded context keeps a hung server (three retry attempts, each with
+	// its own 20s HTTP timeout) from wedging the mesh read loop.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	outcome, err := h.gw.client.ReportInbound(ctx, report)
+	cancel()
 	if err != nil {
 		log.Printf("chat: mesh->FrostTak report failed: %v", err)
 		return
@@ -662,6 +776,7 @@ func (h *handler) OnNodeInfo(ev meshtastic.NodeInfoEvent) {
 		Snr:         ev.SNR,
 		Rssi:        ev.RSSI,
 		Hops:        ev.Hops,
+		Channel:     ev.ChannelName,
 		AuditOnly:   true,
 		Bridged:     false,
 		Outcome:     "not-bridged",
@@ -688,6 +803,7 @@ func (h *handler) OnTelemetry(ev meshtastic.TelemetryEvent) {
 		Snr:         ev.SNR,
 		Rssi:        ev.RSSI,
 		Hops:        ev.Hops,
+		Channel:     ev.ChannelName,
 		AuditOnly:   true,
 		Bridged:     false,
 		Outcome:     "not-bridged",
@@ -741,7 +857,7 @@ func (g *gateway) emit(xml string) bool {
 
 // reportAudit sends a best-effort audit-only inbound report (non-chat mesh
 // traffic + delivery proof for bridged non-chat). Failures are logged, never
-// block the read loop, and are not retried — chat has its own durable path.
+// block the read loop, and are bounded by ReportInbound's short retry window.
 func (g *gateway) reportAudit(r fttak.InboundReport) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

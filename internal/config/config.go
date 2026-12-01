@@ -134,7 +134,10 @@ func (r *Remote) ApplyDefaults() {
 	if r.GroupRole == "" {
 		r.GroupRole = d.GroupRole
 	}
-	if len(r.MeshChannels) == 0 {
+	// nil means the server omitted the field (older server / 404 defaults);
+	// an explicit empty array means the admin disabled every binding and must
+	// stay empty. Treating both as "missing" silently re-enabled channel 0.
+	if r.MeshChannels == nil {
 		r.MeshChannels = d.MeshChannels
 	}
 }

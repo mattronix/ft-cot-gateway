@@ -63,6 +63,39 @@ func TestDecodePositionPacket(t *testing.T) {
 	}
 }
 
+func TestDecodeMeshPacketIdAndEncrypted(t *testing.T) {
+	ct := []byte{0xde, 0xad, 0xbe, 0xef, 0x01, 0x02}
+
+	// MeshPacket{ from=0x3364d558, channel=0x64 (hash), encrypted=ct,
+	//             id=0x92fdf1bc (fixed32) }
+	var mp []byte
+	mp = protowire.AppendTag(mp, 1, protowire.Fixed32Type)
+	mp = protowire.AppendFixed32(mp, 0x3364d558)
+	mp = protowire.AppendTag(mp, 3, protowire.VarintType)
+	mp = protowire.AppendVarint(mp, 0x64)
+	mp = protowire.AppendTag(mp, 5, protowire.BytesType)
+	mp = protowire.AppendBytes(mp, ct)
+	mp = protowire.AppendTag(mp, 6, protowire.Fixed32Type)
+	mp = protowire.AppendFixed32(mp, 0x92fdf1bc)
+
+	got, err := unmarshalMeshPacket(mp)
+	if err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.ID != 0x92fdf1bc {
+		t.Fatalf("id = %08x, want 92fdf1bc", got.ID)
+	}
+	if !bytes.Equal(got.Encrypted, ct) {
+		t.Fatalf("encrypted = %x, want %x", got.Encrypted, ct)
+	}
+	if got.Channel != 0x64 || got.ChannelIndex != -1 {
+		t.Fatalf("channel = %d index = %d, want hash 0x64 and index -1", got.Channel, got.ChannelIndex)
+	}
+	if got.Decoded != nil {
+		t.Fatalf("decoded = %+v, want nil for an encrypted frame", got.Decoded)
+	}
+}
+
 func TestDecodeChannel(t *testing.T) {
 	psk := []byte{0x01, 0x02, 0x03, 0x04}
 

@@ -25,6 +25,10 @@ const (
 	PortNumNodeInfo    = 4  // NODEINFO_APP
 	PortNumRouting     = 5  // ROUTING_APP — carries ACK/NAK for a sent packet
 	PortNumTelemetry   = 67 // TELEMETRY_APP
+
+	// broadcastNodeNum is MeshPacket.to for a channel broadcast. Anything else
+	// is a direct message to one node (PKI-encrypted when it leaves the radio).
+	broadcastNodeNum = 0xffffffff
 )
 
 // ----- outbound -----
@@ -400,16 +404,18 @@ func unmarshalPosition(data []byte) (*Position, error) {
 }
 
 // MeshPacket: from = 1 (fixed32), to = 2 (fixed32), channel = 3 (uint32),
-// decoded = 4 (Data), id = 6 (fixed32 — NOT varint; a wrong wire type here
-// makes the firmware reject the whole ToRadio as malformed), rx_snr = 8 (float),
-// hop_limit = 9 (uint32), want_ack = 10 (bool), rx_rssi = 12 (int32).
+// decoded = 4 (Data), encrypted = 5 (bytes), id = 6 (fixed32 — NOT varint; a
+// wrong wire type here makes the firmware reject the whole ToRadio as
+// malformed), rx_snr = 8 (float), hop_limit = 9 (uint32), want_ack = 10
+// (bool), rx_rssi = 12 (int32).
 type MeshPacket struct {
-	From     uint32
-	To       uint32
-	Decoded  *Data
-	RxSnr    float32
-	HopLimit uint32
-	RxRssi   int32
+	From      uint32
+	To        uint32
+	Decoded   *Data
+	Encrypted []byte // field 5 — set when the radio could not decrypt the frame
+	RxSnr     float32
+	HopLimit  uint32
+	RxRssi    int32
 
 	// fields used when sending text back to the mesh (unused by gateway core)
 	Channel uint32
@@ -418,6 +424,18 @@ type MeshPacket struct {
 	// our packet id) once the message is delivered (or fails) — our proof of
 	// delivery onto the mesh.
 	WantAck bool
+
+	// ChannelIndex is the LOCAL channel index a packet arrived on. For frames
+	// the radio decrypted it is just field 3; for frames WE decrypted it is
+	// the keyring entry's radio index (-1 when the key did not come from this
+	// radio's own channel list). Field 3 on an undecrypted frame is the
+	// one-byte channel HASH, not an index, so callers must use this instead.
+	ChannelIndex int32
+	// ChannelName is the Meshtastic channel name the packet decoded on (from
+	// the radio's channel list or the server key that opened it). It lets the
+	// server resolve a binding when the receiving radio does not itself have
+	// that channel configured at all.
+	ChannelName string
 }
 
 func (m *MeshPacket) Marshal() []byte {
@@ -496,7 +514,7 @@ func RoutingErrorName(code int32) string {
 }
 
 func unmarshalMeshPacket(data []byte) (*MeshPacket, error) {
-	m := &MeshPacket{}
+	m := &MeshPacket{ChannelIndex: -1}
 	fields, err := wireFields(data)
 	if err != nil {
 		return nil, err
@@ -512,12 +530,11 @@ func unmarshalMeshPacket(data []byte) (*MeshPacket, error) {
 				m.To = f.fix32
 			}
 		case 3:
-			// The channel INDEX the radio locally matched this packet to
-			// (it already resolved which of its own channels decrypted it
-			// before handing the packet up to us) — NOT a channel hash.
-			// Was previously unhandled here, so every incoming packet read
-			// back as channel 0 regardless of which index it actually
-			// arrived on, breaking any routing keyed off it.
+			// On a DECODED packet this is the channel INDEX the radio
+			// locally matched (it already resolved which of its own
+			// channels decrypted it before handing the packet up to us).
+			// On an ENCRYPTED packet it is the one-byte channel HASH —
+			// only meaningful once we successfully decrypt it ourselves.
 			if f.typ == protowire.VarintType {
 				m.Channel = uint32(f.varint)
 			}
@@ -528,6 +545,18 @@ func unmarshalMeshPacket(data []byte) (*MeshPacket, error) {
 					return nil, err
 				}
 				m.Decoded = d
+			}
+		case 5:
+			if f.typ == protowire.BytesType {
+				m.Encrypted = f.bytes
+			}
+		case 6:
+			// The packet id is fixed32 (not varint). Parsing it is essential:
+			// it is the server's idempotency key for inbound frames. Leaving
+			// it unset made every retransmission AND every later message from
+			// the same node share id 0, so the server deduplicated real chat.
+			if f.typ == protowire.Fixed32Type {
+				m.ID = f.fix32
 			}
 		case 8:
 			if f.typ == protowire.Fixed32Type {
@@ -542,6 +571,9 @@ func unmarshalMeshPacket(data []byte) (*MeshPacket, error) {
 				m.RxRssi = int32(f.varint)
 			}
 		}
+	}
+	if m.Decoded != nil {
+		m.ChannelIndex = int32(m.Channel)
 	}
 	return m, nil
 }

@@ -50,40 +50,46 @@ type PositionEvent struct {
 	Hops     int
 	PacketID uint32
 	Channel  int32
+	// ChannelName is the Meshtastic channel name the frame decoded on (empty
+	// when the radio did not report / we could not resolve one).
+	ChannelName string
 }
 
 // TextEvent is emitted when a node sends a text message (GeoChat).
 type TextEvent struct {
-	Node     Node
-	Text     string
-	Channel  int32  // local channel INDEX this packet arrived on
-	PacketID uint32 // Meshtastic packet id (for proof-of-delivery correlation)
-	SNR      float32
-	RSSI     int
-	Hops     int
+	Node        Node
+	Text        string
+	Channel     int32  // local channel INDEX this packet arrived on (-1 = unknown)
+	ChannelName string // Meshtastic channel name, when known
+	PacketID    uint32 // Meshtastic packet id (for proof-of-delivery correlation)
+	SNR         float32
+	RSSI        int
+	Hops        int
 }
 
 // NodeInfoEvent is emitted when a node announces its identity (NODEINFO_APP).
 type NodeInfoEvent struct {
-	Node     Node
-	PacketID uint32
-	SNR      float32
-	RSSI     int
-	Hops     int
-	Channel  int32
+	Node        Node
+	PacketID    uint32
+	SNR         float32
+	RSSI        int
+	Hops        int
+	Channel     int32
+	ChannelName string
 }
 
 // TelemetryEvent is emitted when a node sends telemetry (TELEMETRY_APP).
 type TelemetryEvent struct {
-	Node     Node
-	PacketID uint32
-	SNR      float32
-	RSSI     int
-	Hops     int
-	Channel  int32
-	Battery  int
-	HasBatt  bool
-	RawLen   int
+	Node        Node
+	PacketID    uint32
+	SNR         float32
+	RSSI        int
+	Hops        int
+	Channel     int32
+	ChannelName string
+	Battery     int
+	HasBatt     bool
+	RawLen      int
 }
 
 // DeliveryEvent is emitted when the firmware returns a ROUTING-app ACK/NAK for
@@ -117,6 +123,21 @@ type Client struct {
 	channels     map[int32]Channel
 	radioConfig  map[string]any
 	moduleConfig map[string]any
+
+	// keyMu guards the channel-key ring. radioKeys are derived from the
+	// node's own handshake channel list (what it can decode natively);
+	// serverKeys are extra PSKs downloaded from FrostTak, which let us open
+	// frames for channels this radio has never been configured with. keys is
+	// the deduplicated union used on the hot decrypt path.
+	keyMu      sync.RWMutex
+	radioKeys  []channelKey
+	serverKeys []channelKey
+	keys       []channelKey
+
+	// unknownKey is the optional callback fired (rate-limited by the caller)
+	// when an encrypted frame matches none of the keys we currently hold, so
+	// the gateway can fetch a fresh key list from the server.
+	unknownKey atomic.Value // func()
 
 	writeMu sync.Mutex
 
@@ -192,7 +213,7 @@ func (c *Client) SendText(channel int32, text string) (uint32, error) {
 		id = 1
 	}
 	pkt := &MeshPacket{
-		To:      0xffffffff,
+		To:      broadcastNodeNum,
 		Channel: uint32(channel),
 		ID:      id,
 		WantAck: true,
@@ -213,7 +234,7 @@ func (c *Client) SendNodeInfo(channel int32, u User) (uint32, error) {
 		id = 1
 	}
 	pkt := &MeshPacket{
-		To:      0xffffffff,
+		To:      broadcastNodeNum,
 		Channel: uint32(channel),
 		ID:      id,
 		Decoded: &Data{Portnum: PortNumNodeInfo, Payload: u.MarshalUser()},
@@ -232,7 +253,7 @@ func (c *Client) SendPosition(channel int32, lat, lon, alt float64, hasAlt bool)
 		id = 1
 	}
 	pkt := &MeshPacket{
-		To:      0xffffffff,
+		To:      broadcastNodeNum,
 		Channel: uint32(channel),
 		ID:      id,
 		Decoded: &Data{Portnum: PortNumPosition, Payload: MarshalPosition(lat, lon, alt, hasAlt)},
@@ -310,7 +331,9 @@ func (c *Client) Handshake(ctx context.Context) error {
 			c.mergeRadioConfig(c.moduleConfig, fr.ModuleConfigRaw)
 		case fr.ConfigCompleteID != nil:
 			if *fr.ConfigCompleteID == nonce {
-				log.Printf("meshtastic: handshake complete, %d nodes known", c.NodeCount())
+				c.rebuildRadioKeys()
+				log.Printf("meshtastic: handshake complete, %d nodes known, %d channel key(s) loaded",
+					c.NodeCount(), c.KeyCount())
 				return nil
 			}
 		}
@@ -353,15 +376,45 @@ func (c *Client) Run(ctx context.Context, h Handler) error {
 		if fr.NodeInfo != nil {
 			c.seedNode(fr.NodeInfo)
 		}
-		if fr.Packet == nil || fr.Packet.Decoded == nil {
+		if fr.Channel != nil {
+			// A live channel reconfiguration (add/remove/PSK change) must be
+			// reflected in the keyring immediately, not only at next connect.
+			c.storeChannel(fr.Channel)
+		}
+		if fr.Packet == nil {
 			continue
 		}
-		if c.debug.Load() {
-			log.Printf("meshtastic: frame from=!%08x channel=%d portnum=%d payload=%dB hops=%d snr=%.1f rssi=%d",
-				fr.Packet.From, fr.Packet.Channel, fr.Packet.Decoded.Portnum, len(fr.Packet.Decoded.Payload),
-				fr.Packet.HopLimit, fr.Packet.RxSnr, fr.Packet.RxRssi)
+		mp := fr.Packet
+		if mp.Decoded == nil {
+			if len(mp.Encrypted) == 0 {
+				continue
+			}
+			entry, d, ok := c.decryptPacket(mp)
+			if !ok {
+				if c.debug.Load() {
+					log.Printf("meshtastic: undecryptable frame id=0x%08x from=!%08x channelHash=0x%02x encrypted=%dB hops=%d snr=%.1f rssi=%d",
+						mp.ID, mp.From, uint8(mp.Channel), len(mp.Encrypted), mp.HopLimit, mp.RxSnr, mp.RxRssi)
+				}
+				c.notifyUnknownKey()
+				continue
+			}
+			mp.Decoded = d
+			mp.ChannelIndex = entry.index
+			mp.ChannelName = entry.name
+			if c.debug.Load() {
+				log.Printf("meshtastic: decrypted frame id=0x%08x from=!%08x key=%q source=%s index=%d portnum=%d payload=%dB hops=%d snr=%.1f rssi=%d",
+					mp.ID, mp.From, entry.name, entry.source, entry.index, d.Portnum, len(d.Payload),
+					mp.HopLimit, mp.RxSnr, mp.RxRssi)
+			}
+		} else {
+			mp.ChannelName = c.channelName(mp.ChannelIndex)
 		}
-		c.handlePacket(fr.Packet, h)
+		if c.debug.Load() {
+			log.Printf("meshtastic: frame id=0x%08x from=!%08x channel=%d name=%q portnum=%d payload=%dB hops=%d snr=%.1f rssi=%d",
+				mp.ID, mp.From, mp.ChannelIndex, mp.ChannelName, mp.Decoded.Portnum, len(mp.Decoded.Payload),
+				mp.HopLimit, mp.RxSnr, mp.RxRssi)
+		}
+		c.handlePacket(mp, h)
 	}
 }
 
@@ -389,15 +442,28 @@ func (c *Client) handlePacket(mp *MeshPacket, h Handler) {
 	}
 	switch d.Portnum {
 	case PortNumTextMessage:
+		// A text addressed to one node (rather than the broadcast address) is
+		// a PKI direct message. The firmware often decodes it precisely
+		// because this radio is the recipient; relaying it would publish a
+		// private DM onto the whole FrostTak channel. Channel chat is always
+		// broadcast, so anything else is never bridged.
+		if mp.To != 0 && mp.To != broadcastNodeNum {
+			if c.debug.Load() {
+				log.Printf("meshtastic: ignoring direct text from=!%08x to=!%08x id=0x%08x",
+					mp.From, mp.To, mp.ID)
+			}
+			return
+		}
 		node := c.getOrCreate(mp.From)
 		h.OnText(TextEvent{
-			Node:     *node,
-			Text:     string(d.Payload),
-			Channel:  int32(mp.Channel),
-			PacketID: mp.ID,
-			SNR:      mp.RxSnr,
-			RSSI:     int(mp.RxRssi),
-			Hops:     int(mp.HopLimit),
+			Node:        *node,
+			Text:        string(d.Payload),
+			Channel:     mp.ChannelIndex,
+			ChannelName: mp.ChannelName,
+			PacketID:    mp.ID,
+			SNR:         mp.RxSnr,
+			RSSI:        int(mp.RxRssi),
+			Hops:        int(mp.HopLimit),
 		})
 	case PortNumPosition:
 		pos, err := unmarshalPosition(d.Payload)
@@ -410,17 +476,18 @@ func (c *Client) handlePacket(mp *MeshPacket, h Handler) {
 			return
 		}
 		h.OnPosition(PositionEvent{
-			Node:     *node,
-			Lat:      node.LastLat,
-			Lon:      node.LastLon,
-			Alt:      node.LastAlt,
-			Battery:  node.Battery,
-			HasBatt:  node.HasBatt,
-			SNR:      mp.RxSnr,
-			RSSI:     int(mp.RxRssi),
-			Hops:     int(mp.HopLimit),
-			PacketID: mp.ID,
-			Channel:  int32(mp.Channel),
+			Node:        *node,
+			Lat:         node.LastLat,
+			Lon:         node.LastLon,
+			Alt:         node.LastAlt,
+			Battery:     node.Battery,
+			HasBatt:     node.HasBatt,
+			SNR:         mp.RxSnr,
+			RSSI:        int(mp.RxRssi),
+			Hops:        int(mp.HopLimit),
+			PacketID:    mp.ID,
+			Channel:     mp.ChannelIndex,
+			ChannelName: mp.ChannelName,
 		})
 	case PortNumNodeInfo:
 		user, err := unmarshalUser(d.Payload)
@@ -430,12 +497,13 @@ func (c *Client) handlePacket(mp *MeshPacket, h Handler) {
 		}
 		c.updateUser(mp.From, user)
 		h.OnNodeInfo(NodeInfoEvent{
-			Node:     *c.getOrCreate(mp.From),
-			PacketID: mp.ID,
-			SNR:      mp.RxSnr,
-			RSSI:     int(mp.RxRssi),
-			Hops:     int(mp.HopLimit),
-			Channel:  int32(mp.Channel),
+			Node:        *c.getOrCreate(mp.From),
+			PacketID:    mp.ID,
+			SNR:         mp.RxSnr,
+			RSSI:        int(mp.RxRssi),
+			Hops:        int(mp.HopLimit),
+			Channel:     mp.ChannelIndex,
+			ChannelName: mp.ChannelName,
 		})
 	case PortNumTelemetry:
 		tel, err := UnmarshalTelemetry(d.Payload)
@@ -450,15 +518,16 @@ func (c *Client) handlePacket(mp *MeshPacket, h Handler) {
 			batt = tel.BatteryLevel
 		}
 		h.OnTelemetry(TelemetryEvent{
-			Node:     *c.getOrCreate(mp.From),
-			PacketID: mp.ID,
-			SNR:      mp.RxSnr,
-			RSSI:     int(mp.RxRssi),
-			Hops:     int(mp.HopLimit),
-			Channel:  int32(mp.Channel),
-			Battery:  batt,
-			HasBatt:  hadBatt,
-			RawLen:   len(d.Payload),
+			Node:        *c.getOrCreate(mp.From),
+			PacketID:    mp.ID,
+			SNR:         mp.RxSnr,
+			RSSI:        int(mp.RxRssi),
+			Hops:        int(mp.HopLimit),
+			Channel:     mp.ChannelIndex,
+			ChannelName: mp.ChannelName,
+			Battery:     batt,
+			HasBatt:     hadBatt,
+			RawLen:      len(d.Payload),
 		})
 	}
 }
@@ -507,6 +576,7 @@ func (c *Client) storeChannel(ch *Channel) {
 	c.mu.Lock()
 	c.channels[ch.Index] = *ch
 	c.mu.Unlock()
+	c.rebuildRadioKeys()
 	name := ""
 	if ch.Settings != nil {
 		name = ch.Settings.Name

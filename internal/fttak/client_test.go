@@ -2,10 +2,12 @@ package fttak
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -110,5 +112,95 @@ func TestGetConfigAcceptsBareConfig(t *testing.T) {
 	}
 	if poll.Update != nil {
 		t.Errorf("update = %+v, want nil for a bare config", poll.Update)
+	}
+}
+
+// The server hands its channel PSKs to authenticated gateways so the daemon
+// can open frames its own radio could not decode.
+func TestMeshKeysFetchesChannelKeyring(t *testing.T) {
+	var gotPath, gotKey string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotKey = r.Header.Get("X-API-Key")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"channels":[{"name":"KGGALPHA","psk":"To7wq8Clo3mLL8iLSam9JagAoc0iihk4-pYSvvs5ffI="}]}`)
+	}))
+	defer srv.Close()
+
+	keys, err := New(srv.URL, "ftk_test", "test").MeshKeys(context.Background())
+	if err != nil {
+		t.Fatalf("MeshKeys: %v", err)
+	}
+	if gotPath != "/api/gateways/mesh-keys" {
+		t.Fatalf("path = %q", gotPath)
+	}
+	if gotKey != "ftk_test" {
+		t.Fatalf("api key = %q", gotKey)
+	}
+	if len(keys) != 1 || keys[0].Name != "KGGALPHA" ||
+		keys[0].Psk != "To7wq8Clo3mLL8iLSam9JagAoc0iihk4-pYSvvs5ffI=" {
+		t.Fatalf("keys = %+v", keys)
+	}
+}
+
+// A 404 (older server without the keyring route) must degrade to "no extra
+// keys", not a permanent error loop.
+func TestMeshKeys404IsEmpty(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	keys, err := New(srv.URL, "ftk_test", "test").MeshKeys(context.Background())
+	if err != nil || keys != nil {
+		t.Fatalf("MeshKeys = (%v, %v), want (nil, nil)", keys, err)
+	}
+}
+
+// The server claims inbound reports by packet id, so transient 5xx failures are
+// safe (and important) to retry: a brief server restart must not drop mesh chat.
+func TestReportInboundRetriesTransientFailures(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) < 3 {
+			http.Error(w, "temporarily unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"outcome": "bridged"})
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "ftk_test", "test")
+	outcome, err := c.ReportInbound(context.Background(), InboundReport{
+		Index: 0, Text: "hello", NodeId: "!a4c138b4", PacketId: "42",
+	})
+	if err != nil {
+		t.Fatalf("ReportInbound: %v", err)
+	}
+	if outcome != "bridged" {
+		t.Fatalf("outcome = %q, want bridged", outcome)
+	}
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("calls = %d, want 3", got)
+	}
+}
+
+// A permanent rejection (bad API key, malformed body) must fail fast instead of
+// hammering the server three times.
+func TestReportInboundDoesNotRetryPermanentFailures(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "ftk_test", "test")
+	if _, err := c.ReportInbound(context.Background(), InboundReport{Index: 0, Text: "hi"}); err == nil {
+		t.Fatal("ReportInbound succeeded, want an error")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("calls = %d, want 1 (no retry on 401)", got)
 	}
 }
