@@ -225,9 +225,18 @@ func (c *Client) SendText(channel int32, text string) (uint32, error) {
 	return id, nil
 }
 
-// SendNodeInfo re-announces a node's identity onto the mesh (NODEINFO_APP
-// broadcast on the given channel). Used to redistribute centrally-learned
-// nodes onto this gateway's mesh. Returns the packet id.
+// SendNodeInfo broadcasts a NodeInfo (NODEINFO_APP) on the given channel.
+//
+// WARNING: do not use this to "redistribute" or "relay" another node's
+// identity cross-mesh. The firmware unconditionally zeroes (then reassigns to
+// the local radio) MeshPacket.from for anything submitted over this client
+// API — see meshtastic/firmware's MeshService.cpp, handleToRadio(): "we
+// don't let clients assign nodenums to their sent messages". Calling this
+// with a User describing some OTHER node makes THIS gateway's own radio
+// broadcast that node's name/id as ITS OWN identity — it does not inform the
+// mesh that the other node exists. (This bit the old redistributeLoop; see
+// its removal in run.go.) Only safe for announcing the LOCALLY-ATTACHED
+// node's own identity.
 func (c *Client) SendNodeInfo(channel int32, u User) (uint32, error) {
 	id := rand.Uint32()
 	if id == 0 {
@@ -245,8 +254,14 @@ func (c *Client) SendNodeInfo(channel int32, u User) (uint32, error) {
 	return id, nil
 }
 
-// SendPosition relays a position onto the mesh (POSITION_APP broadcast on the
-// given channel) — mesh→mesh location bridging. Returns the packet id.
+// SendPosition broadcasts a Position (POSITION_APP) on the given channel.
+//
+// WARNING: same constraint as SendNodeInfo above — the firmware always
+// attributes a client-API-submitted packet to the locally-attached radio's
+// own node number. This can only announce the LOCAL node's own position; it
+// cannot be used to relay another node's position cross-mesh (that would
+// make this gateway's own radio appear to "teleport" to the other node's
+// location, not inform the mesh that the other node exists there).
 func (c *Client) SendPosition(channel int32, lat, lon, alt float64, hasAlt bool) (uint32, error) {
 	id := rand.Uint32()
 	if id == 0 {
