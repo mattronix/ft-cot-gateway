@@ -81,7 +81,17 @@ type Remote struct {
 	Debug bool `json:"debug"`
 }
 
-// Defaults returns the baseline config used when the server has nothing for us.
+// Defaults returns the baseline config used when the server has nothing for
+// us — in practice, only before this gateway has ever successfully reached
+// FrostTak even once. Once it has, GatewayEndpoints.ResolveMeshConfig (FT-TAK
+// repo, src/FrostTak.Api/GatewayEndpoints.cs) ALWAYS resolves a concrete,
+// non-null meshChannels list server-side (gateway's own -> fleet default ->
+// its own DaemonDefaultMeshChannels() hardcoded fallback), so this local copy
+// is never consulted again. The {index:0, channel:"Cyan"} literal below MUST
+// match DaemonDefaultMeshChannels() exactly — no shared source of truth
+// exists across the two repos, so a change to one with the other forgotten
+// only surfaces as "the pre-first-contact default briefly differs from the
+// post-contact one," not a build/test failure.
 func Defaults() Remote {
 	return Remote{
 		Connection:        "usb",
