@@ -614,51 +614,25 @@ func (g *gateway) meshLoop(ctx context.Context) {
 	}
 }
 
-// redistributeLoop periodically pulls the server's central Meshtastic node DB
-// and re-announces learned nodes onto this gateway's mesh (NODEINFO broadcast),
-// so a node heard by one gateway becomes known across the whole fleet + every
-// mesh. Best-effort; each learned node is re-announced on channel 0.
+// redistributeLoop is DISABLED. It used to pull the server's central
+// Meshtastic node DB and re-announce learned nodes onto this gateway's mesh
+// via SendNodeInfo(0, otherNode) — but the Meshtastic firmware's client API
+// unconditionally zeroes (and the router then reassigns) MeshPacket.from for
+// anything submitted over USB/TCP: see meshtastic/firmware's
+// MeshService.cpp, handleToRadio(): "p.from = 0; // We don't let clients
+// assign nodenums to their sent messages". There is no way for this daemon
+// to transmit a packet attributed to any node other than the gateway's own
+// locally-attached radio. The old behavior did NOT announce "node X exists"
+// to this mesh — it made the GATEWAY'S OWN RADIO periodically broadcast node
+// X's long/short name as its own identity, cycling through every learned
+// node every 10 minutes, which is actively harmful (it corrupts how this
+// gateway's own node appears to the rest of its local mesh). Left as a
+// no-op (rather than removed) as a placeholder for a real fix — identity-
+// preserving cross-mesh relay needs the node's own MQTT module pointed at a
+// broker (Meshtastic's actual bridging mechanism, which injects packets via
+// a different path that preserves the original from), not this client API.
 func (g *gateway) redistributeLoop(ctx context.Context) {
-	for {
-		if !sleepCtx(ctx, 10*time.Minute) {
-			return
-		}
-		nodes, err := g.client.MeshNodes(ctx)
-		if err != nil {
-			log.Printf("nodedb: fetch failed: %v", err)
-			continue
-		}
-		g.connMu.Lock()
-		mesh := g.mesh
-		connected := g.connected
-		g.connMu.Unlock()
-		if !connected || mesh == nil {
-			continue
-		}
-		for _, n := range nodes {
-			if n.Id == "" {
-				continue
-			}
-			var pub []byte
-			if n.PublicKey != "" {
-				if b, err := base64.StdEncoding.DecodeString(n.PublicKey); err == nil {
-					pub = b
-				}
-			}
-			hw, _ := strconv.ParseInt(n.HwModel, 10, 32)
-			role, _ := strconv.ParseInt(n.Role, 10, 32)
-			if _, err := mesh.SendNodeInfo(0, meshtastic.User{
-				ID:        n.Id,
-				LongName:  n.LongName,
-				ShortName: n.ShortName,
-				HwModel:   int32(hw),
-				Role:      int32(role),
-				PublicKey: pub,
-			}); err != nil {
-				log.Printf("nodedb: re-announce %s failed: %v", n.Id, err)
-			}
-		}
-	}
+	<-ctx.Done()
 }
 
 // ----- event handler: mesh -> CoT -> FrostTak -----
