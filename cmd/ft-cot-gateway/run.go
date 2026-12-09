@@ -733,13 +733,44 @@ func (h *handler) OnText(ev meshtastic.TextEvent) {
 	log.Printf("chat: mesh->FrostTak: index=%d %q from %s -> %s", ev.Channel, ev.Text, ev.Node.ID, outcome)
 }
 
-// OnNodeInfo reports a node-identity announce (NODEINFO_APP). Not bridged to
-// output; tracked so every meshtastic message in is visible. Node DB is updated
-// inside the meshtastic client.
+// OnNodeInfo reports a node-identity announce (NODEINFO_APP). This is purely
+// inbound — the mesh node is identifying itself, so there's none of the
+// firmware "p.from = 0" spoofing risk that killed redistributeLoop (that was
+// about this gateway TRANSMITTING an announce on behalf of another node).
+// If we already have a cached last-known position for the node, re-emit it
+// as a fresh PLI so the corrected callsign/identity reaches TAK immediately
+// instead of waiting for the node's next GPS fix. With no cached position
+// there's nothing geospatial to bridge yet, so it stays audit-only.
 func (h *handler) OnNodeInfo(ev meshtastic.NodeInfoEvent) {
 	if h.gw.dryRun {
 		log.Printf("nodeinfo: mesh->FrostTak (dry-run): %s %q", ev.Node.ID, ev.Node.Callsign)
 		return
+	}
+	r := h.gw.getRemote()
+	var uid string
+	bridged := false
+	outcomeStr := "not-bridged"
+	if ev.Node.HasPos {
+		uid = meshUID(ev.Node.ID)
+		p := cot.PLI{
+			UID:        uid,
+			Type:       r.CotType,
+			Lat:        ev.Node.LastLat,
+			Lon:        ev.Node.LastLon,
+			Hae:        ev.Node.LastAlt,
+			HasHae:     ev.Node.LastAlt != 0,
+			Callsign:   callsign(r.CallsignPrefix, ev.Node),
+			GroupName:  r.GroupName,
+			GroupRole:  r.GroupRole,
+			Version:    h.gw.version,
+			Battery:    ev.Node.Battery,
+			HasBattery: ev.Node.HasBatt,
+			Remarks:    "via mesh; identity update (nodeinfo), last-known position",
+			Now:        time.Now(),
+			Stale:      time.Now().Add(time.Duration(r.StaleSeconds) * time.Second),
+		}
+		bridged = h.gw.emit(cot.BuildPLI(p))
+		outcomeStr = outcome(bridged, "bridged", "failed")
 	}
 	h.gw.reportAudit(fttak.InboundReport{
 		Index:       ev.Channel,
@@ -752,13 +783,14 @@ func (h *handler) OnNodeInfo(ev meshtastic.NodeInfoEvent) {
 		Hops:        ev.Hops,
 		Channel:     ev.ChannelName,
 		AuditOnly:   true,
-		Bridged:     false,
-		Outcome:     "not-bridged",
+		Bridged:     bridged,
+		Outcome:     outcomeStr,
 		Text:        ev.Node.Callsign,
 		NodeNum:     strconv.FormatUint(uint64(ev.Node.Num), 10),
 		HwModel:     strconv.FormatInt(int64(ev.Node.HwModel), 10),
 		Role:        strconv.FormatInt(int64(ev.Node.Role), 10),
 		PublicKey:   base64.StdEncoding.EncodeToString(ev.Node.PublicKey),
+		CotUid:      uid,
 	})
 }
 
